@@ -130,15 +130,8 @@ worker.RunSingleBalancer(ctx, logger, forwarder, 5*time.Second)
 
 ```go
 type MyProjectionV1[K eventsourcing.ID] struct {
-	checkpoints projection.Checkpoints[K]
-	txRunner    store.TxRunner
-	// other fields like repositories
-}
-
-func NewMyProjectionV1[K eventsourcing.ID](checkpoints projection.Checkpoints[K]) MyProjectionV1[K] {
-	return MyProjectionV1[K]{
-		checkpoints: checkpoints,
-	}
+	// ApplyOnce records the event ID and updates the read model atomically.
+	ApplyOnce func(context.Context, *sink.Message[K]) error
 }
 
 func (p *MyProjectionV1[K]) Name() string {
@@ -150,10 +143,7 @@ func (*MyProjectionV1[K]) CatchUpOptions() projection.CatchUpOptions {
 }
 
 func (p *MyProjectionV1[K]) Handle(ctx context.Context, msg projection.Message[K]) error {
-	return p.checkpoints.Handle(ctx, msg, func(m *sink.Message[K]) error {
-		// do your stuff
-		return nil
-	})
+	return p.ApplyOnce(ctx, msg.Message)
 }
 ```
 
@@ -168,13 +158,8 @@ esRepo, _ := mysql.NewStoreWithURL[ids.AggID](dburl)
 // esRepo := projection.NewGrpcRepository[ids.AggID](serviceAddr)
 
 sub, _ := kafka.NewSubscriberWithBrokers[ids.AggID](ctx, logger, kafkaUris, "my-topic", nil)
-// store
-kvStore := mysql.NewKVStoreWithURL(dbConfig.Url, "resumes")
-
-// We can use different db connection than the previous kvStore
-db := ... // mysql db connection
-cpStore := mysql.NewKVStore(db, "my_name_checkpoints")
-proj := NewMyProjectionV1[ids.AggID](store.TxRunner(db), projection.NewCheckpoints[ids.AggID](cpStore))
+kvStore, _ := mysql.NewKVStoreWithURL(dbConfig.Url, "resumes")
+proj := &MyProjectionV1[ids.AggID]{ApplyOnce: applyOnce}
 
 // Repository here could be remote, like GrpcRepository
 projector := projection.Project(logger, nil, esRepo, sub, proj, kvStore, 1)
@@ -314,33 +299,13 @@ Boot Partitioned Projection
 - Replay all events from the last recorded position from the event store up to a safe time margin (Catchup).
 - Switch to the event bus and start consuming from the last event position (Live).
 
-> A projection never switches back to catchup.
+The projector periodically saves a resume token for each catchup split in the supplied key-value store. After an interruption, replay starts at the earliest saved position across all splits. A split without a token requires replay from the beginning. Once all splits are marked done, the projector can resume live consumption directly while the saved position is within the catchup window.
 
 ##### Idempotency
 
-A projection must be idempotent.
+A projection can receive the same event more than once. A crash can happen after the read model is updated but before the resume token is saved. Catchup and live delivery also overlap, and the broker can redeliver messages.
 
-There are several ways to make a [projection idempotent](https://event-driven.io/en/projections_and_read_models_in_event_driven_architecture/#idempotency). 
-
-Using this library, projection idempotency can be achieved by recording the last handled event. Events delivered to a projection go through two phases: The catchup and live phase.
-
-An event delivered to a projection will have metadata that describes in what phase the event is coming from, the name of the projector, the partition number and the sequence number. Sequence number is only populated on live phase.
-
-Events are delivered to a projection through a named projector. Several projectors can be used to deliver events to the same projection through different different topics and partitions.
-
-When the events are delivered on the **catchup** phase, the event ID is guaranteed to be monotonic so we can use it as the checkpoint. If a redelivery happens we just need to compare it with the last event and reject it if it is lesser or equal than the last recorded one.
-
-When the events are delivered on the **live** phase from the stream, the event ID is no longer guaranteed to be monotonic, but now we can use the sequence of each partition as the checkpoint.
-
-Events will only change to **live** phase/mode when all events in **catchup** mode are consumed and acknowledged. In between, a control event (switch kind) will be sent with an event ID where no future received events should be lesser or equal.
-
-To make the projection idempotent what we have to do is:
-- under the projector name and partition, record the **event ID**, if catching up, otherwise record the **sequence** and the last event ID in catchup mode, if any. Use the control event to record the threshold event ID.
-- when handling the event, reject events that are less or equal than the threshold event ID. If not reject by the previous condition and if in live mode, reject if the received sequence is less or equal than the last recorded sequence.
-
-An utility providing what was described above provided [here](./projection/checkpoints.go)
-
-See the code above an example of its use for the projection `MyProjectionV1`.
+For a non-idempotent update such as incrementing a balance, implement `applyOnce` in a database transaction. Insert the projection name and event ID into a table with a unique constraint on that pair. Apply the update only if the insert succeeds, treating a duplicate key as an already processed event. Commit both writes together. Use the same logic during catchup and live delivery.
 
 ### Event Migration
 
