@@ -532,22 +532,7 @@ func (r *EsRepository[K, PK]) Forget(ctx context.Context, request eventsourcing.
 }
 
 func (r *EsRepository[K, PK]) GetEvents(ctx context.Context, after, until eventid.EventID, batchSize int, filter store.Filter) ([]*eventsourcing.Event[K], error) {
-	flt := bson.D{
-		{Key: "_id", Value: bson.D{{Key: "$gt", Value: after.String()}}},
-		{Key: "_id", Value: bson.D{{Key: "$lte", Value: until.String()}}},
-		{Key: "migration", Value: bson.D{{Key: "$eq", Value: 0}}},
-	}
-
-	disc := r.discriminatorMerge(ctx, store.OnRetrieve)
-	flt = buildFilter(disc, filter, flt)
-
-	opts := options.Find().SetSort(bson.D{{Key: "_id", Value: 1}})
-	if batchSize > 0 {
-		opts.SetBatchSize(int32(batchSize))
-	} else {
-		opts.SetBatchSize(-1)
-	}
-
+	flt, opts := replayQuery(after, until, batchSize, r.discriminatorMerge(ctx, store.OnRetrieve), filter)
 	rows, err := r.queryEvents(ctx, flt, opts)
 	if err != nil {
 		return nil, faults.Errorf("getting events between ('%d', '%s'] for filter %+v: %w", after, until, filter, err)
@@ -557,6 +542,22 @@ func (r *EsRepository[K, PK]) GetEvents(ctx context.Context, after, until eventi
 	}
 
 	return rows, nil
+}
+
+func replayQuery(after, until eventid.EventID, batchSize int, disc eventsourcing.Discriminator, filter store.Filter) (bson.D, *options.FindOptions) {
+	flt := bson.D{
+		{Key: "_id", Value: bson.D{{Key: "$gt", Value: after.String()}, {Key: "$lte", Value: until.String()}}},
+		{Key: "migration", Value: bson.D{{Key: "$eq", Value: 0}}},
+	}
+
+	flt = buildFilter(disc, filter, flt)
+
+	opts := options.Find().SetSort(bson.D{{Key: "_id", Value: 1}})
+	if batchSize > 0 {
+		opts.SetLimit(int64(batchSize))
+	}
+
+	return flt, opts
 }
 
 func buildFilter(disc eventsourcing.Discriminator, filter store.Filter, flt bson.D) bson.D {

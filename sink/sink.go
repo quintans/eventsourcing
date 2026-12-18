@@ -2,7 +2,7 @@ package sink
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"fmt"
 	"time"
 
@@ -62,7 +62,7 @@ func (m *Message[K]) String() string {
 type messageJSON struct {
 	ID               eventid.EventID             `json:"id,omitempty"`
 	AggregateID      string                      `json:"aggregate_id,omitempty"`
-	AggregateVersion uint32                      `json:"aggregate_version,omitempty"`
+	AggregateVersion uint32                      `json:"aggregate_version,omitzero"`
 	AggregateKind    eventsourcing.Kind          `json:"aggregate_kind,omitempty"`
 	Kind             eventsourcing.Kind          `json:"kind,omitempty"`
 	Body             encoding.Base64             `json:"body,omitempty"`

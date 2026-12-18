@@ -61,7 +61,7 @@ func PartitionedCompetingWorkers[K eventsourcing.ID](
 			lockerFactory,
 			subscriberFactory,
 			topic,
-			0,
+			1,
 			esRepo,
 			projection,
 			resumeStore,

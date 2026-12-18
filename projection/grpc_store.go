@@ -4,7 +4,6 @@ import (
 	"context"
 	"time"
 
-	"github.com/golang/protobuf/ptypes/timestamp"
 	"github.com/oklog/ulid/v2"
 	"github.com/quintans/faults"
 	"google.golang.org/grpc"
@@ -50,9 +49,8 @@ func (c GrpcRepository[K, PK]) GetEvents(ctx context.Context, after, until event
 
 	events := make([]*eventsourcing.Event[K], len(r.Events))
 	for k, v := range r.Events {
-		createdAt, err := tsToTime(v.CreatedAt)
-		if err != nil {
-			return nil, faults.Errorf("could convert timestamp to time: %w", err)
+		if err := v.CreatedAt.CheckValid(); err != nil {
+			return nil, faults.Errorf("invalid event timestamp: %w", err)
 		}
 		eID, err := eventid.Parse(v.Id)
 		if err != nil {
@@ -73,7 +71,7 @@ func (c GrpcRepository[K, PK]) GetEvents(ctx context.Context, after, until event
 			Kind:             eventsourcing.Kind(v.Kind),
 			Body:             v.Body,
 			Discriminator:    v.Discriminators,
-			CreatedAt:        *createdAt,
+			CreatedAt:        v.CreatedAt.AsTime(),
 		}
 	}
 	return events, nil
@@ -102,13 +100,4 @@ func (c GrpcRepository[K, PK]) dial() (pb.StoreClient, *grpc.ClientConn, error) 
 		return nil, nil, faults.Errorf("did not connect: %w", err)
 	}
 	return pb.NewStoreClient(conn), conn, nil
-}
-
-func tsToTime(ts *timestamp.Timestamp) (*time.Time, error) {
-	var exp *time.Time
-	if ts != nil {
-		t := ts.AsTime()
-		exp = &t
-	}
-	return exp, nil
 }

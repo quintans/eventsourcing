@@ -1,6 +1,8 @@
 package test
 
 import (
+	"encoding/json/v2"
+
 	"github.com/quintans/eventsourcing/encoding/jsoncodec"
 	"github.com/quintans/eventsourcing/util/ids"
 
@@ -24,8 +26,8 @@ const (
 )
 
 type AccountCreated struct {
-	Money int64
-	Owner string
+	Money int64  `json:"money"`
+	Owner string `json:"owner"`
 }
 
 func (e *AccountCreated) GetKind() eventsourcing.Kind {
@@ -33,7 +35,7 @@ func (e *AccountCreated) GetKind() eventsourcing.Kind {
 }
 
 type MoneyWithdrawn struct {
-	Money int64
+	Money int64 `json:"money"`
 }
 
 func (e *MoneyWithdrawn) GetKind() eventsourcing.Kind {
@@ -41,7 +43,7 @@ func (e *MoneyWithdrawn) GetKind() eventsourcing.Kind {
 }
 
 type MoneyDeposited struct {
-	Money int64
+	Money int64 `json:"money"`
 }
 
 func (e *MoneyDeposited) GetKind() eventsourcing.Kind {
@@ -49,7 +51,7 @@ func (e *MoneyDeposited) GetKind() eventsourcing.Kind {
 }
 
 type OwnerUpdated struct {
-	Owner string
+	Owner string `json:"owner"`
 }
 
 func (e *OwnerUpdated) GetKind() eventsourcing.Kind {
@@ -165,4 +167,24 @@ func (a *Account) handleMoneyWithdrawn(event *MoneyWithdrawn) {
 
 func (a *Account) handleOwnerUpdated(event *OwnerUpdated) {
 	a.owner = event.Owner
+}
+
+// accountSnapshot keeps the persisted state separate from runtime handlers.
+type accountSnapshot[T any] struct {
+	Status  Status `json:"status"`
+	Balance int64  `json:"balance"`
+	Owner   T      `json:"owner"`
+}
+
+func (a *Account) MarshalJSON() ([]byte, error) {
+	return json.Marshal(accountSnapshot[string]{a.status, a.balance, a.owner})
+}
+
+func (a *Account) UnmarshalJSON(data []byte) error {
+	var state accountSnapshot[string]
+	if err := json.Unmarshal(data, &state); err != nil {
+		return err
+	}
+	a.status, a.balance, a.owner = state.Status, state.Balance, state.Owner
+	return nil
 }

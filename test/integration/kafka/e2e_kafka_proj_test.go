@@ -22,7 +22,6 @@ import (
 	"github.com/quintans/eventsourcing/util/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/testcontainers/testcontainers-go"
 )
 
 var logger = slog.New(slog.NewTextHandler(os.Stdout, nil))
@@ -37,14 +36,12 @@ var (
 )
 
 func TestMain(m *testing.M) {
-	kafkaUris = runKafkaContainer()
 	dbConfig = tMysql.Setup()
+	var cleanup func()
+	kafkaUris, cleanup = runKafkaContainer()
+	defer cleanup()
 
-	// run the tests
-	code := m.Run()
-
-	// exit with the code from the tests
-	os.Exit(code)
+	m.Run()
 }
 
 func TestKafkaProjectionBeforeData(t *testing.T) {
@@ -185,19 +182,13 @@ func TestKafkaProjectionAfterData(t *testing.T) {
 	sinker.Close()
 }
 
-// kafkaContainer represents the Kafka container type used in the module
-type kafkaContainer struct {
-	testcontainers.Container
-	URI string
-}
-
 // runKafkaContainer creates an instance of the Kafka container type
-func runKafkaContainer() []string {
+func runKafkaContainer() ([]string, func()) {
 	port := strconv.Itoa(1024 + rand.Intn(65535-1024))
-	test.DockerCompose("./docker-compose.yaml", "kafka", map[string]string{
+	cleanup := test.DockerCompose("./docker-compose.yaml", "kafka", map[string]string{
 		"EXT_PORT": port,
 	})
-	return []string{"localhost:" + port}
+	return []string{"localhost:" + port}, cleanup
 }
 
 func projectionFromKafka(t *testing.T, ctx context.Context, uri []string, topic string, esRepo *mysql.EsRepository[ids.AggID, *ids.AggID], kvStore *integration.MockKVStore) *integration.ProjectionMock[ids.AggID] {

@@ -50,6 +50,9 @@ func (s *GrpcServer[K]) GetEvents(ctx context.Context, r *pb.GetEventsRequest) (
 }
 
 func pbFilterToFilter(pbFilter *pb.Filter) store.Filter {
+	if pbFilter == nil {
+		return store.Filter{}
+	}
 	types := make([]eventsourcing.Kind, len(pbFilter.AggregateKinds))
 	for k, v := range pbFilter.AggregateKinds {
 		types[k] = eventsourcing.Kind(v)

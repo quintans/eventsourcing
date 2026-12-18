@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"maps"
 	"sync"
@@ -45,6 +44,7 @@ func NewSubscriberWithBrokers[K eventsourcing.ID, PK eventsourcing.IDPt[K]](
 		topic,
 	)
 	if err != nil {
+		_ = client.Close()
 		return nil, faults.Wrap(err)
 	}
 	go func() {
@@ -154,10 +154,6 @@ func (s *Subscriber[K]) StartConsumer(ctx context.Context, startTime *time.Time,
 	}
 
 	gID := groupID(projName, s.topic)
-	group, err := sarama.NewConsumerGroupFromClient(gID, s.client)
-	if err != nil {
-		return faults.Errorf("creating consumer group '%s': %w", gID, err)
-	}
 	logger := s.logger.With(
 		"topic", s.topic,
 		"consumer_group", gID,
@@ -165,12 +161,17 @@ func (s *Subscriber[K]) StartConsumer(ctx context.Context, startTime *time.Time,
 
 	var subPos map[int32]int64
 	if startTime != nil {
+		var err error
 		subPos, err = s.positions(*startTime)
 		if err != nil {
 			return faults.Errorf("getting partition positions '%s': %w", gID, err)
 		}
 	}
 
+	group, err := sarama.NewConsumerGroupFromClient(gID, s.client)
+	if err != nil {
+		return faults.Errorf("creating consumer group '%s': %w", gID, err)
+	}
 	consumer := Consumer[K]{
 		logger:   logger,
 		sub:      s,
@@ -179,55 +180,54 @@ func (s *Subscriber[K]) StartConsumer(ctx context.Context, startTime *time.Time,
 		topic:    s.topic,
 		handler:  handler,
 		subPos:   subPos,
-		ready:    make(chan bool),
+		ready:    make(chan error, 1),
 	}
 
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for {
-			// `Consume` should be called inside an infinite loop, when a
-			// server-side rebalance happens, the consumer session will need to be
-			// recreated to get the new claims
-			if err := group.Consume(ctx, []string{s.topic}, &consumer); err != nil {
-				if errors.Is(err, sarama.ErrClosedConsumerGroup) || errors.Is(err, io.EOF) {
-					return
-				}
-				logger.Error("Error from consumer", log.Err(err))
-				return
-			}
-			// check if context was cancelled, signaling that the consumer should stop
-			if ctx.Err() != nil {
-				return
-			}
+	return consumer.start(ctx, group)
+}
 
-			consumer.ready = make(chan bool)
+// start waits for the first successful setup or a terminal startup error.
+// Sarama calls Setup again on every rebalance.
+func (c *Consumer[K]) start(ctx context.Context, group sarama.ConsumerGroup) error {
+	go func() {
+		defer func() {
+			if err := group.Close(); err != nil {
+				c.logger.Error("Closing consumer group", log.Err(err))
+			}
+		}()
+		for ctx.Err() == nil {
+			if err := group.Consume(ctx, []string{c.topic}, c); err != nil {
+				c.signalReady(err)
+				if ctx.Err() == nil && !errors.Is(err, sarama.ErrClosedConsumerGroup) {
+					c.logger.Error("Error from consumer", log.Err(err))
+				}
+				return
+			}
 		}
 	}()
 
-	<-consumer.ready // Await till the consumer has been set up
-	logger.Info("Consumer group up and running!...")
+	select {
+	case err := <-c.ready:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
-	go func() {
-		<-ctx.Done()
-		logger.Info("Terminating: context cancelled")
-
-		wg.Wait()
-	}()
-
-	return nil
+func (c *Consumer[K]) signalReady(err error) {
+	c.readyOnce.Do(func() { c.ready <- err })
 }
 
 // Consumer represents a Sarama consumer group consumer
 type Consumer[K eventsourcing.ID] struct {
-	logger   *slog.Logger
-	sub      *Subscriber[K]
-	opts     projection.ConsumerOptions[K]
-	projName string
-	topic    string
-	handler  projection.ConsumerHandler[K]
-	ready    chan bool
+	logger    *slog.Logger
+	sub       *Subscriber[K]
+	opts      projection.ConsumerOptions[K]
+	projName  string
+	topic     string
+	handler   projection.ConsumerHandler[K]
+	ready     chan error
+	readyOnce sync.Once
 
 	mu     sync.RWMutex
 	subPos map[int32]int64
@@ -250,7 +250,7 @@ func (c *Consumer[K]) ClearSubPos() {
 // Setup is run at the beginning of a new session, before ConsumeClaim
 func (c *Consumer[K]) Setup(session sarama.ConsumerGroupSession) (er error) {
 	// Mark the consumer as ready
-	defer close(c.ready)
+	defer c.signalReady(nil)
 
 	subPos := c.SubPos()
 	if subPos == nil {

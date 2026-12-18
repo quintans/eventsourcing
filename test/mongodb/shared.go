@@ -31,7 +31,7 @@ const (
 	CollEvents    = "events"
 )
 
-func Setup(dockerComposePath string) DBConfig {
+func Setup(dockerComposePath string) (DBConfig, func()) {
 	dbConfig := DBConfig{
 		Database: DBName,
 		Host:     "localhost",
@@ -39,14 +39,15 @@ func Setup(dockerComposePath string) DBConfig {
 	}
 
 	ctx := context.Background()
-	test.DockerCompose(dockerComposePath, "mongo", map[string]string{
+	cleanup := test.DockerCompose(dockerComposePath, "mongo", map[string]string{
 		"MONGO_PORT": strconv.Itoa(dbConfig.Port),
 	})
 
 	opts := options.Client().ApplyURI(dbConfig.URL())
 	client, err := mongo.Connect(ctx, opts)
 	if err != nil {
-		log.Fatalf("Failed to connect to MongoDB: %s", err)
+		cleanup()
+		log.Panicf("Failed to connect to MongoDB: %s", err)
 	}
 	defer client.Disconnect(context.Background())
 
@@ -58,10 +59,11 @@ func Setup(dockerComposePath string) DBConfig {
 		retry.Delay(time.Second),
 	)
 	if err != nil {
-		log.Fatalf("Failed to create MongoDB schema: %s", err)
+		cleanup()
+		log.Panicf("Failed to create MongoDB schema: %s", err)
 	}
 
-	return dbConfig
+	return dbConfig, cleanup
 }
 
 func dbSchema(cli *mongo.Client) error {

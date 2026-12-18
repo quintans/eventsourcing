@@ -2,6 +2,7 @@ package eventid
 
 import (
 	"database/sql/driver"
+	"encoding/json/v2"
 	"errors"
 	"math/rand"
 	"time"
@@ -111,10 +112,11 @@ func (e *EventID) UnmarshalJSON(data []byte) error {
 	if e == nil {
 		return faults.New("eventid.UnmarshalJSON: UnmarshalJSON on nil pointer")
 	}
-	// strip quotes
-	data = data[1 : len(data)-1]
-
-	decoded, err := Parse(string(data))
+	var value string
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	decoded, err := Parse(value)
 	if err != nil {
 		return faults.Errorf("decode error: %w", err)
 	}

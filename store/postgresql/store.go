@@ -495,6 +495,9 @@ func (r *EsRepository[K, PK]) Forget(ctx context.Context, request eventsourcing.
 }
 
 func (r *EsRepository[K, PK]) GetEvents(ctx context.Context, after, until eventid.EventID, batchSize int, filter store.Filter) ([]*eventsourcing.Event[K], error) {
+	if err := filter.Discriminator.ValidateSQL(); err != nil {
+		return nil, err
+	}
 	var query strings.Builder
 	query.WriteString(fmt.Sprintf("SELECT * FROM %s WHERE id > $1 AND id <= $2 AND migration = 0", r.eventsTable))
 	args := []any{after.String(), until.String()}
@@ -533,7 +536,9 @@ func buildFilter(qry *strings.Builder, prefix string, disc eventsourcing.Discrim
 		conditions = append(conditions, query.String())
 	}
 
-	if filter.Splits > 1 && len(filter.SplitIDs) != int(filter.Splits) {
+	if filter.Splits > 1 && len(filter.SplitIDs) == 0 {
+		conditions = append(conditions, "1 = 0")
+	} else if filter.Splits > 1 && len(filter.SplitIDs) != int(filter.Splits) {
 		args = append(args, filter.Splits)
 		pos := len(args)
 		s := strings.Builder{}
@@ -549,7 +554,7 @@ func buildFilter(qry *strings.Builder, prefix string, disc eventsourcing.Discrim
 
 	for k, v := range disc {
 		args = append(args, v)
-		qry.WriteString(fmt.Sprintf(" AND %s%s = $%d", store.DiscriminatorColumnPrefix, k, len(args)))
+		conditions = append(conditions, fmt.Sprintf("%s%s = $%d", store.DiscriminatorColumnPrefix, k, len(args)))
 	}
 
 	if len(filter.Discriminator) > 0 {
@@ -562,6 +567,10 @@ func buildFilter(qry *strings.Builder, prefix string, disc eventsourcing.Discrim
 				}
 			}
 
+			if len(kv.Values) == 0 {
+				conditions = append(conditions, "1 = 0")
+				continue
+			}
 			var query strings.Builder
 			query.WriteString("(")
 			for idx, v := range kv.Values {
@@ -570,8 +579,8 @@ func buildFilter(qry *strings.Builder, prefix string, disc eventsourcing.Discrim
 				}
 				args = append(args, v)
 				query.WriteString(fmt.Sprintf("%s%s = $%d", store.DiscriminatorColumnPrefix, kv.Key, len(args)))
-				query.WriteString(")")
 			}
+			query.WriteString(")")
 			conditions = append(conditions, query.String())
 		}
 	}

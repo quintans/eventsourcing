@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/docker/go-connections/nat"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	testcontainers "github.com/testcontainers/testcontainers-go"
@@ -21,12 +20,12 @@ import (
 func SetupConsul(t *testing.T) string {
 	ctx := context.Background()
 	tcpPort := "8500"
-	natPort := nat.Port(tcpPort)
 
 	req := testcontainers.ContainerRequest{
-		Image:        "bitnami/consul:latest",
+		Image:        "hashicorp/consul:1.22",
+		Cmd:          []string{"agent", "-dev", "-client=0.0.0.0"},
 		ExposedPorts: []string{tcpPort + "/tcp"},
-		WaitingFor:   wait.ForListeningPort(natPort),
+		WaitingFor:   wait.ForListeningPort(tcpPort),
 	}
 	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: req,
@@ -39,8 +38,10 @@ func SetupConsul(t *testing.T) string {
 	})
 
 	ip, err := container.Host(ctx)
+	require.NoError(t, err)
 
-	port, err := container.MappedPort(ctx, natPort)
+	port, err := container.MappedPort(ctx, tcpPort)
+	require.NoError(t, err)
 
 	consulAddr := fmt.Sprintf("%s:%s", ip, port.Port())
 	time.Sleep(2 * time.Second) // hackish wait strategy

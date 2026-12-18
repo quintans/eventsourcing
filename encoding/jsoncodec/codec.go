@@ -1,22 +1,12 @@
 package jsoncodec
 
 import (
-	"unicode"
+	"encoding/json/v2"
 
-	jsoniter "github.com/json-iterator/go"
-	"github.com/json-iterator/go/extra"
 	"github.com/quintans/faults"
 
 	"github.com/quintans/eventsourcing"
 )
-
-func init() {
-	extra.SupportPrivateFields()
-	extra.SetNamingStrategy(func(s string) string {
-		first := unicode.ToLower(rune(s[0]))
-		return string(first) + s[1:]
-	})
-}
 
 type (
 	Factory[K eventsourcing.ID] func(id K) eventsourcing.Kinder
@@ -44,7 +34,7 @@ func (j *Codec[K]) RegisterUpcaster(kind eventsourcing.Kind, upcaster Upcaster) 
 }
 
 func (Codec[K]) Encode(v eventsourcing.Kinder) ([]byte, error) {
-	b, err := jsoniter.Marshal(v)
+	b, err := json.Marshal(v, json.FormatNilSliceAsNull(true), json.FormatNilMapAsNull(true))
 	return b, faults.Wrap(err)
 }
 
@@ -60,7 +50,7 @@ func (j Codec[K]) Decode(data []byte, meta eventsourcing.DecoderMeta[K]) (events
 		return target, nil
 	}
 
-	err := jsoniter.Unmarshal(data, target)
+	err := json.Unmarshal(data, target, json.MatchCaseInsensitiveNames(true))
 	if err != nil {
 		return nil, faults.Wrap(err)
 	}

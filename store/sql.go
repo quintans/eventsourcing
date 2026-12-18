@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"regexp"
 
 	"github.com/jmoiron/sqlx"
 	"github.com/quintans/faults"
@@ -75,4 +76,17 @@ type txKey struct{}
 func TxFromContext(ctx context.Context) Session {
 	tx, _ := ctx.Value(txKey{}).(Session) // with _ it will not panic if nil
 	return tx
+}
+
+var discriminatorSuffix = regexp.MustCompile(`^[a-zA-Z0-9_]+$`)
+
+// ValidateSQL checks discriminator keys before they become part of column
+// names. Only the values can be passed as SQL parameters.
+func (f DiscriminatorFilter) ValidateSQL() error {
+	for _, entry := range f {
+		if entry == nil || !discriminatorSuffix.MatchString(entry.Key) {
+			return faults.New("invalid SQL discriminator key")
+		}
+	}
+	return nil
 }
