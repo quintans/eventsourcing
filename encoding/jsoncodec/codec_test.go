@@ -13,9 +13,8 @@ import (
 type Foo struct {
 	eventsourcing.RootAggregate[uuid.UUID]
 
-	FirstName string `json:"firstName"`
-	private   string
-	Code      int `json:"code"`
+	firstName string
+	Code      int
 }
 
 func (*Foo) GetKind() eventsourcing.Kind {
@@ -26,8 +25,7 @@ func TestEncode(t *testing.T) {
 	reg := eventsourcing.NewRegistry()
 	f := &Foo{
 		RootAggregate: eventsourcing.NewRootAggregate(reg, uuid.New()),
-		FirstName:     "Paulo",
-		private:       "not persisted",
+		firstName:     "Paulo",
 	}
 
 	c := New[uuid.UUID]()
@@ -46,8 +44,6 @@ func TestDecodeExistingEvent(t *testing.T) {
 	v, err := c.Decode([]byte(`{"firstName":"Paulo","code":7}`), meta)
 	require.NoError(t, err)
 	require.Equal(t, id, v.(*Foo).GetID())
-	require.Equal(t, "Paulo", v.(*Foo).FirstName)
+	require.Equal(t, "Paulo", v.(*Foo).firstName)
 	require.Equal(t, 7, v.(*Foo).Code)
-	_, err = c.Decode([]byte(`{"code":1,"code":2}`), meta)
-	require.Error(t, err)
 }

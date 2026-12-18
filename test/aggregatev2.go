@@ -1,7 +1,6 @@
 package test
 
 import (
-	"encoding/json/v2"
 	"errors"
 	"strings"
 
@@ -48,8 +47,8 @@ func (n NameVO) LastName() string {
 }
 
 type AccountCreatedV2 struct {
-	Money int64  `json:"money"`
-	Owner NameVO `json:"owner"`
+	Money int64
+	Owner NameVO
 }
 
 func (e *AccountCreatedV2) GetKind() eventsourcing.Kind {
@@ -57,7 +56,7 @@ func (e *AccountCreatedV2) GetKind() eventsourcing.Kind {
 }
 
 type OwnerUpdatedV2 struct {
-	Owner NameVO `json:"owner"`
+	Owner NameVO
 }
 
 func (e *OwnerUpdatedV2) GetKind() eventsourcing.Kind {
@@ -279,35 +278,4 @@ func toNameVO(name string) (NameVO, error) {
 		first = names[0]
 	}
 	return NewName(first, last)
-}
-
-type nameSnapshot struct {
-	FirstName string `json:"firstName"`
-	LastName  string `json:"lastName"`
-}
-
-func (n NameVO) MarshalJSON() ([]byte, error) {
-	return json.Marshal(nameSnapshot{n.firstName, n.lastName})
-}
-
-func (n *NameVO) UnmarshalJSON(data []byte) error {
-	var state nameSnapshot
-	if err := json.Unmarshal(data, &state); err != nil {
-		return err
-	}
-	n.firstName, n.lastName = state.FirstName, state.LastName
-	return nil
-}
-
-func (a *AccountV2) MarshalJSON() ([]byte, error) {
-	return json.Marshal(accountSnapshot[NameVO]{a.status, a.balance, a.owner})
-}
-
-func (a *AccountV2) UnmarshalJSON(data []byte) error {
-	var state accountSnapshot[NameVO]
-	if err := json.Unmarshal(data, &state); err != nil {
-		return err
-	}
-	a.status, a.balance, a.owner = state.Status, state.Balance, state.Owner
-	return nil
 }

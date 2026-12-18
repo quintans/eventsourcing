@@ -49,9 +49,7 @@ This example demonstrates a MySQL event store producing events to Kafka and proj
 
 ### Codec Registry
 
-The built-in codec uses `encoding/json/v2` and requires Go 1.27.5 or later. When migrating from the previous codec, add explicit JSON tags to preserve stored names, for example ``Money int64 `json:"money"` ``. Untagged exported fields now use their Go names when written. The decoder accepts case differences for existing events.
-
-Private fields are no longer serialized automatically. For aggregates with private state, implement `MarshalJSON` and `UnmarshalJSON` using a snapshot struct with exported, tagged fields. Restore only the persisted state so the ID and handlers installed by the factory survive decoding. See [Account](test/aggregate.go) and [AccountV2](test/aggregatev2.go) for examples. Verify existing snapshots and upcasters before deploying.
+The built-in `jsoncodec` uses jsoniter to persist events and snapshots without requiring JSON tags or serialization methods on domain types. It includes private fields such as `balance`, writes `Owner` as `owner`, and skips underscore-prefixed fields such as `_reg`. Keep runtime-only state out of snapshots by following that convention.
 
 ```go
 func NewJSONCodec() *jsoncodec.Codec[ids.AggID] {
