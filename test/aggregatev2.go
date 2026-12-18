@@ -129,13 +129,13 @@ func NewAccountV2(owner NameVO, money int64) (*AccountV2, error) {
 func DehydratedAccountV2(id ids.AggID) *AccountV2 {
 	reg := eventsourcing.NewRegistry()
 	a := &AccountV2{
-		RootAggregate: eventsourcing.NewRootAggregate(reg, id),
+		RootAggregate: reg.NewRootAggregate(id),
 		_reg:          reg,
 	}
-	eventsourcing.EventHandler(reg, a.handleAccountCreatedV2)
-	eventsourcing.EventHandler(reg, a.handleMoneyDeposited)
-	eventsourcing.EventHandler(reg, a.handleMoneyWithdrawn)
-	eventsourcing.EventHandler(reg, a.handleOwnerUpdatedV2)
+	reg.EventHandler(a.handleAccountCreatedV2)
+	reg.EventHandler(a.handleMoneyDeposited)
+	reg.EventHandler(a.handleMoneyWithdrawn)
+	reg.EventHandler(a.handleOwnerUpdatedV2)
 	return a
 }
 

@@ -350,7 +350,7 @@ func (r *EsRepository[K, PK]) applyTxHandlers(ctx context.Context, doc *Event, i
 		return nil
 	}
 
-	e, err := toEventsourcingEvent[K, PK](doc, id)
+	e, err := doc.toEventSourcingEvent[K, PK](id)
 	if err != nil {
 		return err
 	}
@@ -620,12 +620,12 @@ func (r *EsRepository[K, PK]) queryEvents(ctx context.Context, filter bson.D, op
 	}
 
 	events := []*eventsourcing.Event[K]{}
-	for _, evt := range evts {
-		lastEventID, err := eventid.Parse(evt.ID)
+	for _, doc := range evts {
+		lastEventID, err := eventid.Parse(doc.ID)
 		if err != nil {
-			return nil, faults.Errorf("unable to parse message ID '%s': %w", evt.ID, err)
+			return nil, faults.Errorf("unable to parse message ID '%s': %w", doc.ID, err)
 		}
-		evt, err := toEventsourcingEvent[K, PK](evt, lastEventID)
+		evt, err := doc.toEventSourcingEvent[K, PK](lastEventID)
 		if err != nil {
 			return nil, err
 		}
@@ -635,7 +635,7 @@ func (r *EsRepository[K, PK]) queryEvents(ctx context.Context, filter bson.D, op
 	return events, nil
 }
 
-func toEventsourcingEvent[K eventsourcing.ID, PK eventsourcing.IDPt[K]](e *Event, id eventid.EventID) (*eventsourcing.Event[K], error) {
+func (e *Event) toEventSourcingEvent[K eventsourcing.ID, PK eventsourcing.IDPt[K]](id eventid.EventID) (*eventsourcing.Event[K], error) {
 	aggID := PK(new(K))
 	err := aggID.UnmarshalText([]byte(e.AggregateID))
 	if err != nil {

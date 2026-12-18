@@ -24,7 +24,7 @@ func (*Foo) GetKind() eventsourcing.Kind {
 func TestEncode(t *testing.T) {
 	reg := eventsourcing.NewRegistry()
 	f := &Foo{
-		RootAggregate: eventsourcing.NewRootAggregate(reg, uuid.New()),
+		RootAggregate: reg.NewRootAggregate(uuid.New()),
 		firstName:     "Paulo",
 	}
 
@@ -37,7 +37,7 @@ func TestEncode(t *testing.T) {
 func TestDecodeExistingEvent(t *testing.T) {
 	c := New[uuid.UUID]()
 	c.RegisterFactory("foo", func(id uuid.UUID) eventsourcing.Kinder {
-		return &Foo{RootAggregate: eventsourcing.NewRootAggregate(eventsourcing.NewRegistry(), id)}
+		return &Foo{RootAggregate: eventsourcing.NewRegistry().NewRootAggregate(id)}
 	})
 	id := uuid.New()
 	meta := eventsourcing.DecoderMeta[uuid.UUID]{Kind: "foo", AggregateID: id}

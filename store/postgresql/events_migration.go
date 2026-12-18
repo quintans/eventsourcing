@@ -170,7 +170,7 @@ func (r *EsRepository[K, PK]) saveMigration(
 			}
 			if aggregate != nil {
 				event.ID = lastID
-				evt, err := toEventSourcingEvent[K, PK](event)
+				evt, err := event.toEventSourcingEvent[K, PK]()
 				if err != nil {
 					return err
 				}

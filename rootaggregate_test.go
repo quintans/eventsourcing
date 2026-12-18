@@ -79,3 +79,19 @@ func TestHandlerCall(t *testing.T) {
 		})
 	}
 }
+
+func TestRegistryEventHandler(t *testing.T) {
+	reg := NewRegistry()
+	var handled []Kind
+	reg.EventHandler(func(e Created) { handled = append(handled, e.GetKind()) })
+	EventHandler(reg, func(e Updated) { handled = append(handled, e.GetKind()) })
+
+	id := uuid.New()
+	root := reg.NewRootAggregate(id)
+	legacy := NewRootAggregate(reg, id)
+	assert.Equal(t, id, root.GetID())
+	assert.Equal(t, id, legacy.GetID())
+	assert.NoError(t, root.HandleEvent(Created{}))
+	assert.NoError(t, legacy.HandleEvent(Updated{}))
+	assert.Equal(t, []Kind{"created", "updated"}, handled)
+}

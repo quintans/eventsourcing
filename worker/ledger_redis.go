@@ -50,7 +50,7 @@ func (r *RedisLedger) Name() string {
 }
 
 func (r *RedisLedger) Peers(ctx context.Context) ([]Peer, error) {
-	results, err := doAsync(r, func(c *redis.Client) ([]Peer, error) {
+	results, err := r.doAsync(func(c *redis.Client) ([]Peer, error) {
 		return r.list(ctx, c)
 	})
 	if len(results) < r.quorum {
@@ -141,7 +141,7 @@ func (r *RedisLedger) list(ctx context.Context, c *redis.Client) ([]Peer, error)
 
 func (r *RedisLedger) Register(ctx context.Context, workers []string) error {
 	s := strings.Join(workers, separator)
-	_, err := doAsync(r, func(c *redis.Client) (string, error) {
+	_, err := r.doAsync(func(c *redis.Client) (string, error) {
 		status, err := c.Set(ctx, r.name, s, r.expiration).Result()
 		if err != nil {
 			return "", faults.Wrap(err)
@@ -152,7 +152,7 @@ func (r *RedisLedger) Register(ctx context.Context, workers []string) error {
 }
 
 func (r *RedisLedger) Close(ctx context.Context) error {
-	_, err := doAsync(r, func(c *redis.Client) (int64, error) {
+	_, err := r.doAsync(func(c *redis.Client) (int64, error) {
 		status, err := c.Del(ctx, r.name).Result()
 		if err != nil {
 			return 0, faults.Wrap(err)
@@ -167,7 +167,7 @@ type result[T any] struct {
 	Err error
 }
 
-func doAsync[T any](r *RedisLedger, actFn func(*redis.Client) (T, error)) ([]T, error) {
+func (r *RedisLedger) doAsync[T any](actFn func(*redis.Client) (T, error)) ([]T, error) {
 	ch := make(chan result[T], len(r.pool))
 	for _, client := range r.pool {
 		go func(client *redis.Client) {
