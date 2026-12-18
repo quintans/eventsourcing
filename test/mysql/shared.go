@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/docker/go-connections/nat"
 	_ "github.com/golang-migrate/migrate/v4/source/file"
 	"github.com/quintans/eventsourcing/store/mysql"
 	testcontainers "github.com/testcontainers/testcontainers-go"
@@ -34,7 +33,6 @@ func Setup() DBConfig {
 	}
 
 	tcpPort := strconv.Itoa(dbConfig.Port)
-	natPort := nat.Port(tcpPort)
 
 	req := testcontainers.ContainerRequest{
 		Image:        "mariadb:10.2",
@@ -44,7 +42,7 @@ func Setup() DBConfig {
 			"MYSQL_DATABASE":      dbConfig.Database,
 		},
 		Cmd:        []string{"--log-bin", "--binlog-format=ROW"},
-		WaitingFor: wait.ForListeningPort(natPort),
+		WaitingFor: wait.ForListeningPort(tcpPort),
 	}
 	time.Sleep(3 * time.Second)
 	ctx := context.Background()
@@ -61,13 +59,13 @@ func Setup() DBConfig {
 		log.Fatalf("Failed to get container host: %s", err)
 	}
 
-	port, err := container.MappedPort(ctx, natPort)
+	port, err := container.MappedPort(ctx, tcpPort)
 	if err != nil {
 		log.Fatalf("Failed to get container port: %s", err)
 	}
 
 	dbConfig.Host = ip
-	dbConfig.Port = port.Int()
+	dbConfig.Port = int(port.Num())
 
 	return dbConfig
 }

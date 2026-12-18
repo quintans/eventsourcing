@@ -27,7 +27,6 @@ const (
 )
 
 type resumeKV struct {
-	done      bool
 	eventID   eventid.EventID
 	partition uint32
 }
@@ -76,7 +75,7 @@ func Project[K eventsourcing.ID](
 	)
 }
 
-func asyncSaveResumes(ctx context.Context, logger *slog.Logger, resumeStore store.KVStore, projName, topic string) (chan<- resumeKV, <-chan struct{}) {
+func asyncSaveResumes(ctx context.Context, logger *slog.Logger, resumeStore store.KVStore, projName, topic string) (chan<- resumeKV, func()) {
 	resumeCh := make(chan resumeKV, resumeBuffer)
 	done := make(chan struct{})
 
@@ -84,12 +83,7 @@ func asyncSaveResumes(ctx context.Context, logger *slog.Logger, resumeStore stor
 	go func() {
 		defer close(done)
 		for kv := range resumeCh {
-			if (kv == resumeKV{}) {
-				// quit received
-				return
-			}
-
-			t := Token{Done: kv.done, EventID: kv.eventID}
+			t := Token{EventID: kv.eventID}
 			err := saveResume(ctx, resumeStore, projName, topic, kv.partition, t)
 			if err != nil {
 				if errors.Is(err, ctx.Err()) {
@@ -103,12 +97,11 @@ func asyncSaveResumes(ctx context.Context, logger *slog.Logger, resumeStore stor
 			}
 		}
 	}()
-	go func() {
-		<-ctx.Done()
-		resumeCh <- resumeKV{} // signal quit
-	}()
-
-	return resumeCh, done
+	// Only the coordinator closes the queue, after all replay workers exit.
+	return resumeCh, func() {
+		close(resumeCh)
+		<-done
+	}
 }
 
 // resume first applies all events needed to catchup up to the subscription and then start consuming from the stream.
@@ -125,6 +118,12 @@ func resume[K eventsourcing.ID](
 	projection Projection[K],
 	resumeStore store.KVStore,
 ) error {
+	if catchupSplits < 1 {
+		return faults.New("catchup splits must be positive")
+	}
+	// Releasing the catchup lock cancels its context. Live consumers belong
+	// to the worker and must outlive that lock.
+	workerCtx := ctx
 	if lockerFactory != nil {
 		name := fmt.Sprintf("%s:%s-lock", projection.Name(), topic)
 		locker := lockerFactory(name)
@@ -146,8 +145,6 @@ func resume[K eventsourcing.ID](
 		}
 	}
 
-	resumeCh, done := asyncSaveResumes(ctx, logger, resumeStore, projection.Name(), topic)
-
 	options := projection.CatchUpOptions()
 	catchUpWindow := util.IfZero(options.CatchUpWindow, defaultCatchupWindow)
 
@@ -155,29 +152,31 @@ func resume[K eventsourcing.ID](
 	defer cancel()
 
 	name := fmt.Sprintf("%s:%s", projection.Name(), topic)
+	if catchUpWindow < 0 {
+		return faults.New("catchup window must be positive")
+	}
+	after, catchup, err := catchupAfter(catchupCtx, topic, projection.Name(), resumeStore, uint32(catchupSplits))
+	if err != nil {
+		return faults.Wrap(err)
+	}
+	if err := catchupCtx.Err(); err != nil {
+		return err
+	}
+	if !catchup && time.Since(after.Time()) < catchUpWindow {
+		logger.Info("There is nothing to catchup. Starting consumer from the last position")
+		return startConsuming(workerCtx, name, nil, subscriber, projection)
+	}
+
+	offset := util.IfZero(options.StartOffset, defaultUntilOffset)
 	for {
 		start := time.Now()
-
-		after, catchup, er := catchupAfter(catchupCtx, topic, projection.Name(), resumeStore, uint32(catchupSplits))
-		if er != nil {
-			return faults.Wrap(er)
-		}
-
-		if !catchup && start.Sub(after.Time()) < catchUpWindow {
-			logger.Info("There is nothing to catchup. Starting consumer from the last position")
-			return startConsuming(ctx, name, nil, subscriber, projection)
-		}
-
-		var wg sync.WaitGroup
-
-		errsCh := make(chan error, catchupSplits)
-
-		offset := util.IfZero(options.StartOffset, defaultUntilOffset)
 		until := eventid.NewWithTime(start).OffsetTime(-offset)
 
 		if after.Compare(until) < 0 {
+			resumeCh, flush := asyncSaveResumes(catchupCtx, logger, resumeStore, projection.Name(), topic)
+			var wg sync.WaitGroup
+			errsCh := make(chan error, catchupSplits)
 			for split := 1; split <= catchupSplits; split++ {
-				split := split
 				wg.Add(1)
 
 				go func() {
@@ -197,6 +196,7 @@ func resume[K eventsourcing.ID](
 			}
 
 			wg.Wait()
+			flush()
 			close(errsCh)
 
 			var err error
@@ -208,16 +208,14 @@ func resume[K eventsourcing.ID](
 			}
 		}
 
+		if err := catchupCtx.Err(); err != nil {
+			return err
+		}
 		// if the catch up took less than catchUpWindow we can safely exit and switch to the event bus
 		if time.Since(start) < catchUpWindow {
-			resumeCh <- resumeKV{} // signal quit
-
-			// waits for all the catchup resume tokens to be saved
-			<-done
-
 			// The transition is internal. Only events reach the projection handler.
 			startTime := until.Time().Add(-offset)
-			err := startConsuming(ctx, name, &startTime, subscriber, projection)
+			err := startConsuming(workerCtx, name, &startTime, subscriber, projection)
 			if err != nil {
 				return faults.Errorf("starting to consume after catch up: %w", err)
 			}
@@ -239,6 +237,12 @@ func resume[K eventsourcing.ID](
 			}
 
 			return nil
+		}
+
+		// All splits scanned through until, even those with no events to
+		// checkpoint. Only a restart needs the persisted recovery positions.
+		if after.Compare(until) < 0 {
+			after = until
 		}
 	}
 }
@@ -347,7 +351,11 @@ func catching[K eventsourcing.ID](
 
 		v, ok := lastTime.Load(partition)
 		if !ok || time.Since(v.(time.Time)) >= updateResumeInterval {
-			resumeCh <- resumeKV{eventID: msg.ID, partition: partition}
+			select {
+			case resumeCh <- resumeKV{eventID: msg.ID, partition: partition}:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 			lastTime.Store(partition, time.Now())
 		}
 

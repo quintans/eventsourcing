@@ -99,12 +99,17 @@ func StartAt(sequence uint64) StartOption {
 }
 
 func (p Player[K]) Replay(ctx context.Context, handler MessageHandlerFunc[K], afterEventID, untilEventID eventid.EventID, filters ...store.FilterOption) (eventid.EventID, int64, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	ch1 := getEvents(ctx, p.store, afterEventID, untilEventID, p.batchSize, filters...)
 	r := <-handleEvents(ctx, ch1, afterEventID, handler, p.customFilter)
 	if r.Error != nil {
 		return eventid.Zero, 0, faults.Wrap(r.Error)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return eventid.Zero, 0, err
+	}
 	return r.AfterEventID, r.Count, nil
 }
 
@@ -130,18 +135,19 @@ func getEvents[K eventsourcing.ID](
 			f(&filter)
 		}
 
-		for {
+		for ctx.Err() == nil {
 			events, err := eventStore.GetEvents(ctx, afterEventID, untilEventID, batchSize, filter)
+			if err == nil && len(events) == 0 {
+				return
+			}
+			select {
+			case out <- GetEventsReply[K]{Events: events, Error: err}:
+			case <-ctx.Done():
+				return
+			}
 			if err != nil {
-				out <- GetEventsReply[K]{Error: err}
 				return
 			}
-
-			if len(events) == 0 {
-				return
-			}
-
-			out <- GetEventsReply[K]{Events: events}
 
 			afterEventID = events[len(events)-1].ID
 
@@ -186,6 +192,9 @@ func handleEvents[K eventsourcing.ID](
 			}
 
 			for _, evt := range in.Events {
+				if err = ctx.Err(); err != nil {
+					return
+				}
 				if customFilter == nil || customFilter(evt) {
 					err = handler(ctx, sink.ToMessage(evt))
 					if err != nil {

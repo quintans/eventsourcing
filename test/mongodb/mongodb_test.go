@@ -38,13 +38,11 @@ const (
 var dbConfig DBConfig
 
 func TestMain(m *testing.M) {
-	dbConfig = Setup("./docker-compose.yaml")
+	var cleanup func()
+	dbConfig, cleanup = Setup("./docker-compose.yaml")
 
-	// run the tests
-	code := m.Run()
-
-	// exit with the code from the tests
-	os.Exit(code)
+	defer cleanup()
+	m.Run()
 }
 
 // creates a independent connection
@@ -403,10 +401,10 @@ func TestForget(t *testing.T) {
 	require.NoError(t, err)
 	cursor, err := db.Collection(eventsCollection).Find(ctx, bson.M{
 		"aggregate_id": bson.D{
-			{"$eq", id.String()},
+			{Key: "$eq", Value: id.String()},
 		},
 		"kind": bson.D{
-			{"$eq", "OwnerUpdated"},
+			{Key: "$eq", Value: "OwnerUpdated"},
 		},
 	})
 	require.NoError(t, err)
@@ -429,7 +427,7 @@ func TestForget(t *testing.T) {
 
 	cursor, err = db.Collection(snapshotsCollection).Find(ctx, bson.M{
 		"aggregate_id": bson.D{
-			{"$eq", id.String()},
+			{Key: "$eq", Value: id.String()},
 		},
 	})
 	require.NoError(t, err)
@@ -469,10 +467,10 @@ func TestForget(t *testing.T) {
 
 	cursor, err = db.Collection(eventsCollection).Find(ctx, bson.M{
 		"aggregate_id": bson.D{
-			{"$eq", id.String()},
+			{Key: "$eq", Value: id.String()},
 		},
 		"kind": bson.D{
-			{"$eq", "OwnerUpdated"},
+			{Key: "$eq", Value: "OwnerUpdated"},
 		},
 	})
 	require.NoError(t, err)
@@ -494,7 +492,7 @@ func TestForget(t *testing.T) {
 
 	cursor, err = db.Collection(snapshotsCollection).Find(ctx, bson.M{
 		"aggregate_id": bson.D{
-			{"$eq", id.String()},
+			{Key: "$eq", Value: id.String()},
 		},
 	})
 	require.NoError(t, err)
@@ -668,10 +666,10 @@ func getEvents(ctx context.Context, dbConfig DBConfig, coll string, id ids.AggID
 		return nil, err
 	}
 	defer db.Client().Disconnect(ctx)
-	opts := options.Find().SetSort(bson.D{{"_id", 1}})
+	opts := options.Find().SetSort(bson.D{{Key: "_id", Value: 1}})
 	cursor, err := db.Collection(coll).Find(ctx, bson.M{
 		"aggregate_id": bson.D{
-			{"$eq", id.String()},
+			{Key: "$eq", Value: id.String()},
 		},
 	}, opts)
 	if err != nil {
@@ -692,10 +690,10 @@ func getSnapshots(ctx context.Context, dbConfig DBConfig, coll string, id ids.Ag
 		return nil, err
 	}
 	defer db.Client().Disconnect(ctx)
-	opts := options.Find().SetSort(bson.D{{"_id", 1}})
+	opts := options.Find().SetSort(bson.D{{Key: "_id", Value: 1}})
 	cursor, err := db.Collection(coll).Find(ctx, bson.M{
 		"aggregate_id": bson.D{
-			{"$eq", id.String()},
+			{Key: "$eq", Value: id.String()},
 		},
 	}, opts)
 	if err != nil {

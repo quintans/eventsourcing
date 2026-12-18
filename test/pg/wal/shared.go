@@ -4,9 +4,7 @@ import (
 	"context"
 	"log"
 	"strconv"
-	"time"
 
-	"github.com/docker/go-connections/nat"
 	_ "github.com/golang-migrate/migrate/v4/source/file"
 	_ "github.com/lib/pq"
 	testcontainers "github.com/testcontainers/testcontainers-go"
@@ -25,7 +23,6 @@ func setup() tpg.DBConfig {
 	}
 
 	tcpPort := strconv.Itoa(dbConfig.Port)
-	natPort := nat.Port(tcpPort)
 
 	req := testcontainers.ContainerRequest{
 		FromDockerfile: testcontainers.FromDockerfile{
@@ -40,9 +37,8 @@ func setup() tpg.DBConfig {
 			"PG_REP_USER":       dbConfig.Username,
 			"PG_REP_PASSWORD":   dbConfig.Password,
 		},
-		WaitingFor: wait.ForListeningPort(natPort),
+		WaitingFor: wait.ForExec([]string{"pg_isready", "-h", "127.0.0.1", "-U", dbConfig.Username, "-d", dbConfig.Database}),
 	}
-	time.Sleep(3 * time.Second)
 	ctx := context.Background()
 	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: req,
@@ -57,13 +53,13 @@ func setup() tpg.DBConfig {
 		log.Fatalf("failed to get container host: %v", err)
 	}
 
-	port, err := container.MappedPort(ctx, natPort)
+	port, err := container.MappedPort(ctx, tcpPort)
 	if err != nil {
 		log.Fatalf("failed to get container port: %v", err)
 	}
 
 	dbConfig.Host = ip
-	dbConfig.Port = port.Int()
+	dbConfig.Port = int(port.Num())
 
 	return dbConfig
 }

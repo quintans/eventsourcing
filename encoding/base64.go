@@ -2,7 +2,7 @@ package encoding
 
 import (
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/v2"
 	"fmt"
 
 	"github.com/quintans/faults"
@@ -13,11 +13,7 @@ type Base64 []byte
 
 // MarshalJSON returns m as a base64 encoding of m.
 func (m Base64) MarshalJSON() ([]byte, error) {
-	if m == nil {
-		return []byte{}, nil
-	}
-	encoded := `"` + base64.StdEncoding.EncodeToString(m) + `"`
-	return []byte(encoded), nil
+	return json.Marshal([]byte(m), json.FormatNilSliceAsNull(true))
 }
 
 // UnmarshalJSON sets *m to a decoded base64.
@@ -25,15 +21,19 @@ func (m *Base64) UnmarshalJSON(data []byte) error {
 	if m == nil {
 		return faults.New("util.Base64: UnmarshalJSON on nil pointer")
 	}
-	// strip quotes
-	data = data[1 : len(data)-1]
-
-	decoded, err := base64.StdEncoding.DecodeString(string(data))
-	if err != nil {
-		return faults.Errorf("util.Base64: decode error: %w", err)
+	var value *string
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
 	}
-
-	*m = append((*m)[0:0], decoded...)
+	if value == nil {
+		*m = nil
+		return nil
+	}
+	decoded, err := ParseBase64(*value)
+	if err != nil {
+		return err
+	}
+	*m = decoded
 	return nil
 }
 

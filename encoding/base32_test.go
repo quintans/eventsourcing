@@ -123,3 +123,19 @@ func TestUnmarshall(t *testing.T) {
 		})
 	}
 }
+
+func TestBase32RoundTrip(t *testing.T) {
+	for n := 0; n <= 32; n++ {
+		data := make([]byte, n)
+		for i := range data {
+			data[i] = byte(i + 1)
+		}
+		decoded, err := UnmarshalBase32(MarshalBase32(data))
+		require.NoError(t, err)
+		require.Equal(t, data, decoded)
+	}
+	for _, invalid := range []string{"0", "000", "000000", "01", "04\n", "XX!"} {
+		_, err := UnmarshalBase32(invalid)
+		require.ErrorIs(t, err, ErrInvalidString)
+	}
+}

@@ -39,11 +39,19 @@ Beyond the event store and streaming capabilities, this project includes complet
 
 > **Warning**: Code examples below may be outdated
 
+## Testing
+
+Run `go test -tags unit -race ./...` for unit tests. Integration tests require Docker. The MongoDB and Kafka suites also use the `docker compose` CLI with `up --wait` support.
+
 ## Quick Start
 
 This example demonstrates a MySQL event store producing events to Kafka and projecting them.
 
 ### Codec Registry
+
+The built-in codec uses `encoding/json/v2` and requires Go 1.27.5 or later. When migrating from the previous codec, add explicit JSON tags to preserve stored names, for example ``Money int64 `json:"money"` ``. Untagged exported fields now use their Go names when written. The decoder accepts case differences for existing events.
+
+Private fields are no longer serialized automatically. For aggregates with private state, implement `MarshalJSON` and `UnmarshalJSON` using a snapshot struct with exported, tagged fields. Restore only the persisted state so the ID and handlers installed by the factory survive decoding. See [Account](test/aggregate.go) and [AccountV2](test/aggregatev2.go) for examples. Verify existing snapshots and upcasters before deploying.
 
 ```go
 func NewJSONCodec() *jsoncodec.Codec[ids.AggID] {

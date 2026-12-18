@@ -26,13 +26,11 @@ var logger = slog.New(slog.NewTextHandler(os.Stdout, nil))
 var dbConfig tmg.DBConfig
 
 func TestMain(m *testing.M) {
-	dbConfig = tmg.Setup("../docker-compose.yaml")
+	var cleanup func()
+	dbConfig, cleanup = tmg.Setup("../docker-compose.yaml")
 
-	// run the tests
-	code := m.Run()
-
-	// exit with the code from the tests
-	os.Exit(code)
+	defer cleanup()
+	m.Run()
 }
 
 type slot struct {

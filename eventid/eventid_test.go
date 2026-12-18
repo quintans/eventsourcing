@@ -18,3 +18,12 @@ func TestMonotonic(t *testing.T) {
 		last = id
 	}
 }
+
+func TestUnmarshalInvalidJSON(t *testing.T) {
+	id := New()
+	original := id
+	for _, data := range []string{"0", "12", "{}", "[]"} {
+		require.Error(t, id.UnmarshalJSON([]byte(data)))
+		require.Equal(t, original, id)
+	}
+}
