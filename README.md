@@ -75,13 +75,13 @@ func NewJSONCodec() *jsoncodec.Codec[ids.AggID] {
 func DehydratedAccount(id ids.AggID) *Account {
 	reg := eventsourcing.NewRegistry()
 	a := &Account{
-		RootAggregate: eventsourcing.NewRootAggregate(reg, id),
+		RootAggregate: reg.NewRootAggregate(id),
 		_reg:          reg,
 	}
-	eventsourcing.EventHandler(reg, a.handleAccountCreated)
-	eventsourcing.EventHandler(reg, a.handleMoneyDeposited)
-	eventsourcing.EventHandler(reg, a.handleMoneyWithdrawn)
-	eventsourcing.EventHandler(reg, a.handleOwnerUpdated)
+	reg.EventHandler(a.handleAccountCreated)
+	reg.EventHandler(a.handleMoneyDeposited)
+	reg.EventHandler(a.handleMoneyWithdrawn)
+	reg.EventHandler(a.handleOwnerUpdated)
 	return a
 }
 ```

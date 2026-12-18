@@ -113,7 +113,7 @@ func (r *EsRepository[K, PK]) eventsForMigration(ctx context.Context, aggregateK
 		if err != nil {
 			return nil, faults.Wrap(err)
 		}
-		evt, err := toEventsourcingEvent[K, PK](v, id)
+		evt, err := v.toEventSourcingEvent[K, PK](id)
 		if err != nil {
 			return nil, err
 		}
@@ -213,7 +213,7 @@ func (r *EsRepository[K, PK]) saveMigration(
 			if err != nil {
 				return err
 			}
-			evt, err := toEventsourcingEvent[K, PK](event, lastID)
+			evt, err := event.toEventSourcingEvent[K, PK](lastID)
 			if err != nil {
 				return err
 			}

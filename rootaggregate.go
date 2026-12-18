@@ -28,10 +28,16 @@ type RootAggregate[K ID] struct {
 	_registry *Registry
 }
 
+// NewRootAggregate creates an aggregate root that uses registry for event handling.
 func NewRootAggregate[K ID](registry *Registry, id K) RootAggregate[K] {
+	return registry.NewRootAggregate(id)
+}
+
+// NewRootAggregate creates an aggregate root that uses r for event handling.
+func (r *Registry) NewRootAggregate[K ID](id K) RootAggregate[K] {
 	return RootAggregate[K]{
 		_id:       id,
-		_registry: registry,
+		_registry: r,
 	}
 }
 
@@ -51,6 +57,12 @@ func (a *RootAggregate[K]) HandleEvent(event Eventer) error {
 	return a._registry.handlerCall(event)
 }
 
+// EventHandler registers a typed handler for the event kind reported by the zero value of E.
+func (r *Registry) EventHandler[E Eventer](handler Handler[E]) {
+	EventHandler(r, handler)
+}
+
+// EventHandler registers a typed handler with any EventRegister.
 func EventHandler[E Eventer](r EventRegister, handler Handler[E]) {
 	var zero E
 	r.RegisterEvent(zero.GetKind(), func(e Eventer) {

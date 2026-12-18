@@ -273,7 +273,7 @@ func (r *EsRepository[K, PK]) applyTxHandlers(ctx context.Context, event *Event)
 		return nil
 	}
 
-	e, err := toEventSourcingEvent[K, PK](event)
+	e, err := event.toEventSourcingEvent[K, PK]()
 	if err != nil {
 		return err
 	}
@@ -640,7 +640,7 @@ func (r *EsRepository[K, PK]) queryEvents(ctx context.Context, discriminator eve
 		}
 
 		event.Discriminator = m
-		evt, err := toEventSourcingEvent[K, PK](&event)
+		evt, err := event.toEventSourcingEvent[K, PK]()
 		if err != nil {
 			return nil, err
 		}
@@ -650,7 +650,7 @@ func (r *EsRepository[K, PK]) queryEvents(ctx context.Context, discriminator eve
 	return events, nil
 }
 
-func toEventSourcingEvent[K eventsourcing.ID, PK eventsourcing.IDPt[K]](e *Event) (*eventsourcing.Event[K], error) {
+func (e *Event) toEventSourcingEvent[K eventsourcing.ID, PK eventsourcing.IDPt[K]]() (*eventsourcing.Event[K], error) {
 	id := PK(new(K))
 	err := id.UnmarshalText([]byte(e.AggregateID))
 	if err != nil {
