@@ -171,7 +171,6 @@ type MessageKind string
 
 var (
 	MessageKindCatchup MessageKind = "catchup"
-	MessageKindSwitch  MessageKind = "switch"
 	MessageKindLive    MessageKind = "live"
 )
 

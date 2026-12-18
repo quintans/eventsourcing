@@ -87,8 +87,10 @@ func TestNATSProjectionBeforeData(t *testing.T) {
 	time.Sleep(time.Second)
 
 	events := proj.Events()
-	require.Len(t, events, 4)
-	assert.Equal(t, ids.Zero, events[0].AggregateID) // control event (switch)
+	require.Len(t, events, 3)
+	for _, event := range events {
+		assert.Equal(t, acc.GetID(), event.AggregateID)
+	}
 
 	balance, ok := proj.BalanceByID(acc.GetID())
 	require.True(t, ok)
@@ -164,8 +166,10 @@ func TestNATSProjectionAfterData(t *testing.T) {
 	time.Sleep(time.Second)
 
 	events := proj.Events()
-	assert.Len(t, events, 5)
-	assert.Equal(t, ids.Zero, events[3].AggregateID) // control event (switch)
+	require.Len(t, events, 4)
+	for _, event := range events {
+		assert.Equal(t, acc.GetID(), event.AggregateID)
+	}
 
 	balance, ok = proj.BalanceByID(acc.GetID())
 	require.True(t, ok)
