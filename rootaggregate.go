@@ -24,8 +24,8 @@ type Eventer interface {
 type Handler[E any] func(E)
 
 type RootAggregate[K ID] struct {
-	_id       K         `json:"-"`
-	_registry *Registry `json:"-"`
+	_id       K
+	_registry *Registry
 }
 
 func NewRootAggregate[K ID](registry *Registry, id K) RootAggregate[K] {
