@@ -8,6 +8,6 @@ psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<-E
 EOSQL
 cat >> ${PGDATA}/postgresql.conf <<EOF
 wal_level=logical
-max_wal_senders=5
-max_replication_slots=5
+max_wal_senders=20
+max_replication_slots=20
 EOF

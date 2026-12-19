@@ -136,13 +136,13 @@ func (f *Feed[K, PK]) Run(ctx context.Context) error {
 	})
 	defer stop()
 
+	// where to resume from. Without a position the binlog is read from its beginning.
+	pos := lastResumePosition
+
 	return backoff.Retry(func() error {
 		// A canal cannot be run again once it stops, so every attempt has its own,
-		// resuming after the last transaction that was delivered.
-		pos, err := parse(string(blh.lastResumeToken))
-		if err != nil {
-			return backoff.Permanent(err)
-		}
+		// resuming after the last transaction that the previous one went through.
+
 		// drop the rows of a transaction that was interrupted. They will be read again.
 		blh.events = nil
 
@@ -167,6 +167,12 @@ func (f *Feed[K, PK]) Run(ctx context.Context) error {
 		} else {
 			f.logger.Info("Starting feeding", "from", pos)
 			err = c.RunFrom(pos)
+		}
+
+		// The position only moves at the end of a transaction, after its events were delivered.
+		// It also covers the transactions without events for this feed, that the resume token knows nothing about.
+		if synced := c.SyncedPosition(); synced.Name != "" && synced.Compare(pos) > 0 {
+			pos = synced
 		}
 
 		mu.Lock()
@@ -203,6 +209,9 @@ func (f *Feed[K, PK]) newCanal() (*canal.Canal, error) {
 	cfg.ReadTimeout = 300 * time.Millisecond
 	cfg.Flavor = f.flavour
 	cfg.Dump.ExecutionPath = ""
+	// The syncer tries once to recover a broken connection. If it cannot, the feed takes over,
+	// with its backoff, and gives up when the backoff is exhausted, instead of silently retrying forever.
+	cfg.MaxReconnectAttempts = 1
 	// cfg.Dump.Where = `"id='0'"`
 
 	cfg.IncludeTableRegex = []string{".*\\." + f.eventsTable}
@@ -395,6 +404,16 @@ func (r *rec) find(colName string) any {
 }
 
 func (h *binlogHandler[K, PK]) String() string { return "binlogHandler" }
+
+// OnPosSynced is called at the end of every transaction, and when the canal is closed, without a header.
+func (h *binlogHandler[K, PK]) OnPosSynced(header *replication.EventHeader, _ mysql.Position, _ mysql.GTIDSet, _ bool) error {
+	// The feed is making progress, so the next failure starts a new series of retries.
+	// Otherwise the time the feed was healthy would count as time spent retrying.
+	if header != nil {
+		h.backoff.Reset()
+	}
+	return nil
+}
 
 func (h *binlogHandler[K, PK]) OnXID(header *replication.EventHeader, xid mysql.Position) error {
 	if len(h.events) == 0 {
