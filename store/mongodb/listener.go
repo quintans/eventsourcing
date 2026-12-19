@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
-	"errors"
 	"log/slog"
 	"time"
 
@@ -29,6 +28,8 @@ type Feed[K eventsourcing.ID, PK eventsourcing.IDPt[K]] struct {
 	eventsCollection string
 	sinker           sink.Sinker[K]
 	filter           *store.Filter
+
+	backoffMaxElapsedTime time.Duration
 }
 
 type FeedOption[K eventsourcing.ID, PK eventsourcing.IDPt[K]] func(*Feed[K, PK])
@@ -36,6 +37,14 @@ type FeedOption[K eventsourcing.ID, PK eventsourcing.IDPt[K]] func(*Feed[K, PK])
 func WithFeedEventsCollection[K eventsourcing.ID, PK eventsourcing.IDPt[K]](eventsCollection string) FeedOption[K, PK] {
 	return func(p *Feed[K, PK]) {
 		p.eventsCollection = eventsCollection
+	}
+}
+
+// WithFeedBackoffMaxElapsedTime sets for how long the feed tries to reconnect before stopping with an error.
+// The default is 10s.
+func WithFeedBackoffMaxElapsedTime[K eventsourcing.ID, PK eventsourcing.IDPt[K]](duration time.Duration) FeedOption[K, PK] {
+	return func(p *Feed[K, PK]) {
+		p.backoffMaxElapsedTime = duration
 	}
 }
 
@@ -52,6 +61,8 @@ func NewFeed[K eventsourcing.ID, PK eventsourcing.IDPt[K]](logger *slog.Logger, 
 		connString:       connString,
 		eventsCollection: "events",
 		sinker:           sinker,
+
+		backoffMaxElapsedTime: 10 * time.Second,
 	}
 
 	for _, o := range opts {
@@ -107,79 +118,95 @@ func (f *Feed[K, PK]) Run(ctx context.Context) error {
 	pipeline := mongo.Pipeline{matchPipeline}
 
 	eventsCollection := client.Database(f.dbName).Collection(f.eventsCollection)
-	var eventsStream *mongo.ChangeStream
-	if len(lastResumeToken) != 0 {
+
+	b := backoff.NewExponentialBackOff()
+	b.MaxElapsedTime = f.backoffMaxElapsedTime
+
+	return backoff.Retry(func() error {
+		err := f.stream(ctx, eventsCollection, pipeline, &lastResumeToken, b)
+		if ctx.Err() != nil {
+			f.logger.Info("Shutting down feed", "dbName", f.dbName, "eventsCollection", f.eventsCollection)
+			return backoff.Permanent(ctx.Err())
+		}
+		return err
+	}, b)
+}
+
+// stream opens a change stream after the last resume token and forwards its events, keeping the token up to date.
+//
+// A change stream that fails cannot be used again, so every attempt opens its own.
+func (f *Feed[K, PK]) stream(
+	ctx context.Context,
+	eventsCollection *mongo.Collection,
+	pipeline mongo.Pipeline,
+	lastResumeToken *[]byte,
+	b *backoff.ExponentialBackOff,
+) error {
+	opts := options.ChangeStream()
+	if len(*lastResumeToken) != 0 {
 		f.logger.Info("Starting feeding",
 			"filter", f.filter,
-			"lastResumeToken", hex.EncodeToString(lastResumeToken),
+			"lastResumeToken", hex.EncodeToString(*lastResumeToken),
 		)
-		eventsStream, err = eventsCollection.Watch(ctx, pipeline, options.ChangeStream().SetResumeAfter(bson.Raw(lastResumeToken)))
-		if err != nil {
-			return faults.Wrap(err)
-		}
+		opts.SetResumeAfter(bson.Raw(*lastResumeToken))
 	} else {
 		f.logger.Info("Starting feeding from the beginning",
 			"filter", f.filter,
 		)
-		eventsStream, err = eventsCollection.Watch(ctx, pipeline, options.ChangeStream().SetStartAtOperationTime(&primitive.Timestamp{}))
-		if err != nil {
-			return faults.Wrap(err)
-		}
+		opts.SetStartAtOperationTime(&primitive.Timestamp{})
 	}
-	defer eventsStream.Close(ctx)
 
-	// TODO should be configured
-	b := backoff.NewExponentialBackOff()
-	b.MaxElapsedTime = 10 * time.Second
+	eventsStream, err := eventsCollection.Watch(ctx, pipeline, opts)
+	if err != nil {
+		return faults.Errorf("opening the change stream: %w", err)
+	}
+	defer eventsStream.Close(context.Background())
 
-	// TODO is there any instance that it is no
-	return backoff.Retry(func() error {
-		for eventsStream.Next(ctx) {
-			var changeEvent ChangeEvent
-			if err := eventsStream.Decode(&changeEvent); err != nil {
-				return faults.Wrap(backoff.Permanent(err))
-			}
-			eventDoc := changeEvent.FullDocument
+	// The database is reachable, so the next failure starts a new series of retries.
+	// Otherwise the time the feed was healthy would count as time spent retrying.
+	b.Reset()
 
-			lastResumeToken = []byte(eventsStream.ResumeToken())
-			id, err := eventid.Parse(eventDoc.ID)
-			if err != nil {
-				return faults.Wrap(backoff.Permanent(err))
-			}
-			aggID := PK(new(K))
-			err = aggID.UnmarshalText([]byte(eventDoc.AggregateID))
-			if err != nil {
-				return faults.Errorf("unmarshaling id '%s': %w", eventDoc.AggregateID, backoff.Permanent(err))
-			}
+	for eventsStream.Next(ctx) {
+		var changeEvent ChangeEvent
+		if err := eventsStream.Decode(&changeEvent); err != nil {
+			return faults.Wrap(backoff.Permanent(err))
+		}
+		eventDoc := changeEvent.FullDocument
 
-			event := &eventsourcing.Event[K]{
-				ID:               id,
-				AggregateID:      *aggID,
-				AggregateIDHash:  uint32(eventDoc.AggregateIDHash),
-				AggregateVersion: eventDoc.AggregateVersion,
-				AggregateKind:    eventDoc.AggregateKind,
-				Kind:             eventDoc.Kind,
-				Body:             eventDoc.Body,
-				Discriminator:    toDiscriminator(eventDoc.Discriminator),
-				CreatedAt:        eventDoc.CreatedAt,
-				Migrated:         eventDoc.Migrated,
-			}
-			err = f.sinker.Sink(ctx, event, sink.Meta{ResumeToken: lastResumeToken})
-			if err != nil {
-				// the stream already moved past this event, so retrying here would skip it.
-				// Failing lets the feed be restarted from the last saved resume token.
-				return faults.Errorf("sinking: %w", backoff.Permanent(err))
-			}
-
-			b.Reset()
+		resumeToken := []byte(eventsStream.ResumeToken())
+		id, err := eventid.Parse(eventDoc.ID)
+		if err != nil {
+			return faults.Wrap(backoff.Permanent(err))
+		}
+		aggID := PK(new(K))
+		err = aggID.UnmarshalText([]byte(eventDoc.AggregateID))
+		if err != nil {
+			return faults.Errorf("unmarshaling id '%s': %w", eventDoc.AggregateID, backoff.Permanent(err))
 		}
 
-		f.logger.Info("Shutting down feed", "dbName", f.dbName, "eventsCollection", f.eventsCollection)
-
-		err := eventsStream.Err()
-		if errors.Is(err, context.Canceled) {
-			return backoff.Permanent(err)
+		event := &eventsourcing.Event[K]{
+			ID:               id,
+			AggregateID:      *aggID,
+			AggregateIDHash:  uint32(eventDoc.AggregateIDHash),
+			AggregateVersion: eventDoc.AggregateVersion,
+			AggregateKind:    eventDoc.AggregateKind,
+			Kind:             eventDoc.Kind,
+			Body:             eventDoc.Body,
+			Discriminator:    toDiscriminator(eventDoc.Discriminator),
+			CreatedAt:        eventDoc.CreatedAt,
+			Migrated:         eventDoc.Migrated,
 		}
-		return err
-	}, b)
+		err = f.sinker.Sink(ctx, event, sink.Meta{ResumeToken: resumeToken})
+		if err != nil {
+			// Failing lets the feed be restarted from the last saved resume token.
+			return faults.Errorf("sinking: %w", backoff.Permanent(err))
+		}
+		// only a delivered event moves the position to resume from
+		*lastResumeToken = resumeToken
+	}
+
+	if err := eventsStream.Err(); err != nil {
+		return faults.Errorf("reading the change stream: %w", err)
+	}
+	return faults.New("the change stream was closed")
 }
