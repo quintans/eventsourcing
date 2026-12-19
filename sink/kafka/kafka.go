@@ -57,11 +57,14 @@ func NewSink[K eventsourcing.ID, PK eventsourcing.IDPt[K]](logger *slog.Logger, 
 	}
 	prd, err := sarama.NewSyncProducerFromClient(client)
 	if err != nil {
+		_ = client.Close()
 		return nil, faults.Errorf("initializing kafka producer: %w", err)
 	}
 
 	allPartitions, err := client.Partitions(topic)
 	if err != nil {
+		_ = prd.Close()
+		_ = client.Close()
 		return nil, faults.Errorf("getting partitions: %w", err)
 	}
 
@@ -168,7 +171,7 @@ func (s *Sink[K]) Sink(_ context.Context, e *eventsourcing.Event[K], m sink.Meta
 	}
 	partition, _, err := s.producer.SendMessage(msg)
 	if err != nil {
-		return faults.Errorf("encoding event: %w", err)
+		return faults.Errorf("sending message: %w", err)
 	}
 
 	topic, err := resumeTokenKey(s.topic, partition+1)

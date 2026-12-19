@@ -51,6 +51,7 @@ func (l *Lock) Lock(ctx context.Context) (context.Context, error) {
 	}
 	acquired, _, err := l.client.KV().Acquire(acquireKv, options)
 	if err != nil {
+		_, _ = l.client.Session().Destroy(sID, nil)
 		return nil, faults.Wrap(err)
 	}
 
@@ -117,7 +118,12 @@ func (l *Lock) WaitForUnlock(ctx context.Context) error {
 				done <- nil
 				return
 			}
-			<-ticker.C
+			select {
+			case <-ctx.Done():
+				done <- faults.Wrap(ctx.Err())
+				return
+			case <-ticker.C:
+			}
 		}
 	}()
 	err := <-done
@@ -129,7 +135,14 @@ func (l *Lock) WaitForLock(ctx context.Context) (context.Context, error) {
 	for {
 		ctx2, err := l.Lock(ctx)
 		if errors.Is(err, dist.ErrLockAlreadyAcquired) {
-			_ = l.WaitForUnlock(ctx)
+			if er := l.WaitForUnlock(ctx); er != nil {
+				// could not check the lock. Pausing avoids hammering the server
+				select {
+				case <-ctx.Done():
+					return nil, faults.Wrap(ctx.Err())
+				case <-time.After(l.expiry / 2):
+				}
+			}
 			continue
 		} else if err != nil {
 			return nil, faults.Wrap(err)

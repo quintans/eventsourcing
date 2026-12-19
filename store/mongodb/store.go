@@ -377,6 +377,10 @@ func isMongoDup(err error) bool {
 }
 
 func (r *EsRepository[K, PK]) GetSnapshot(ctx context.Context, aggregateID K) (eventsourcing.Snapshot[K], error) {
+	if !r.IsSnapshotEnabled() {
+		return eventsourcing.Snapshot[K]{}, nil
+	}
+
 	snap := Snapshot{}
 	opts := options.FindOne()
 	opts.SetSort(bson.D{{Key: "aggregate_version", Value: -1}})
@@ -498,6 +502,10 @@ func (r *EsRepository[K, PK]) Forget(ctx context.Context, request eventsourcing.
 	}
 
 	// for snapshots
+	if !r.IsSnapshotEnabled() {
+		return nil
+	}
+
 	filter = bson.D{
 		{Key: "aggregate_id", Value: bson.D{{Key: "$eq", Value: request.AggregateID.String()}}},
 	}
@@ -535,7 +543,7 @@ func (r *EsRepository[K, PK]) GetEvents(ctx context.Context, after, until eventi
 	flt, opts := replayQuery(after, until, batchSize, r.discriminatorMerge(ctx, store.OnRetrieve), filter)
 	rows, err := r.queryEvents(ctx, flt, opts)
 	if err != nil {
-		return nil, faults.Errorf("getting events between ('%d', '%s'] for filter %+v: %w", after, until, filter, err)
+		return nil, faults.Errorf("getting events between ('%s', '%s'] for filter %+v: %w", after, until, filter, err)
 	}
 	if len(rows) == 0 {
 		return nil, nil
@@ -566,7 +574,7 @@ func buildFilter(disc eventsourcing.Discriminator, filter store.Filter, flt bson
 	}
 
 	if filter.Splits > 1 && len(filter.SplitIDs) != int(filter.Splits) {
-		flt = append(flt, splitFilter("aggregate_id_hash", filter.Splits, filter.SplitIDs))
+		flt = append(flt, splitFilter("aggregate_id_hash", filter.Splits, filter.SplitRemainders()))
 	}
 
 	for k, v := range disc {
@@ -589,9 +597,10 @@ func buildFilter(disc eventsourcing.Discriminator, filter store.Filter, flt bson
 	return flt
 }
 
-func splitFilter(field string, splits uint32, splitIDs []uint32) bson.E {
+// splitFilter selects the documents where 'field % splits' is one of the remainders.
+func splitFilter(field string, splits uint32, remainders []uint32) bson.E {
 	field = "$" + field
-	// aggregate: { $expr: {"$eq": [{"$mod" : [$field, splits]}],  split]} }
+	// aggregate: { $expr: {"$in": [{"$mod" : [$field, splits]}, remainders]} }
 	return bson.E{
 		Key: "$expr",
 		Value: bson.D{
@@ -599,7 +608,7 @@ func splitFilter(field string, splits uint32, splitIDs []uint32) bson.E {
 				bson.D{
 					{Key: "$mod", Value: bson.A{field, splits}},
 				},
-				splitIDs,
+				remainders,
 			}},
 		},
 	}

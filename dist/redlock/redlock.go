@@ -133,11 +133,15 @@ func (m *Lock) Unlock(ctx context.Context) error {
 	n, err := m.pool.DoAsync(func(client *redis.Client) (bool, error) {
 		return m.release(ctx, client, m.value)
 	})
-	if n < m.quorum {
-		return err
-	}
 
+	// Whatever the outcome, we no longer consider the lock as ours.
+	// If the key could not be deleted, because the lock was lost or redis is unreachable, it will expire,
+	// since it is no longer extended. Keeping it marked as held would prevent this instance from ever locking again.
 	m.iAmDone()
+
+	if n < m.quorum && err != nil {
+		return faults.Errorf("releasing lock '%s': %w", m.name, err)
+	}
 
 	return nil
 }
@@ -225,16 +229,18 @@ func (m *Lock) WaitForUnlock(ctx context.Context) error {
 				return m.exists(ctx2, c)
 			})
 			cancel()
-			if err != nil {
+			// no quorum, no lock
+			if n < m.quorum {
+				// unless we could not ask enough nodes
 				done <- faults.Wrap(err)
 				return
 			}
-			// no quorum, no lock
-			if n < m.quorum {
-				done <- nil
+			select {
+			case <-ctx.Done():
+				done <- faults.Wrap(ctx.Err())
 				return
+			case <-ticker.C:
 			}
-			<-ticker.C
 		}
 	}()
 	err := <-done
@@ -254,7 +260,14 @@ func (m *Lock) WaitForLock(ctx context.Context) (context.Context, error) {
 	for {
 		ctx2, err := m.Lock(ctx)
 		if errors.Is(err, dist.ErrLockAlreadyAcquired) {
-			_ = m.WaitForUnlock(ctx)
+			if er := m.WaitForUnlock(ctx); er != nil {
+				// could not check the lock. Pausing avoids hammering the server
+				select {
+				case <-ctx.Done():
+					return nil, faults.Wrap(ctx.Err())
+				case <-time.After(m.expiry / 2):
+				}
+			}
 			continue
 		} else if err != nil {
 			return nil, faults.Wrap(err)

@@ -14,7 +14,8 @@ import (
 )
 
 const (
-	maxWait = time.Minute
+	maxWait    = time.Minute
+	minBackoff = 100 * time.Millisecond
 )
 
 type Repository[K eventsourcing.ID] interface {
@@ -102,25 +103,26 @@ func (p *Poller[K]) Feed(ctx context.Context, sinker sink.Sinker[K]) error {
 }
 
 func (p *Poller[K]) pull(ctx context.Context, sinker sink.Sinker[K]) {
-	wait := p.pullInterval
+	// backoff is kept apart from the wait, which can be zero after a slow but successful pull
+	backoff := p.pullInterval
 
 	for {
+		var wait time.Duration
 		now := time.Now()
 		err := p.catchUp(ctx, sinker)
 		if err != nil {
-			wait += 2 * wait
-			if wait > maxWait {
-				wait = maxWait
+			if ctx.Err() != nil {
+				return
 			}
+			backoff = min(max(backoff, minBackoff)*3, maxWait)
+			wait = backoff
 			p.logger.Error("Failure retrieving events. Backing off.",
 				"backoff", wait,
 				log.Err(err),
 			)
 		} else {
-			wait = p.pullInterval - time.Since(now)
-			if wait < 0 {
-				wait = 0
-			}
+			backoff = p.pullInterval
+			wait = max(p.pullInterval-time.Since(now), 0)
 		}
 
 		t := time.NewTimer(wait)

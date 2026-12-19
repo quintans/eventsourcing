@@ -276,8 +276,8 @@ func (r *EsRepository[K, PK]) applyTxHandlers(ctx context.Context, event *Event)
 }
 
 func isDup(err error) bool {
-	me, ok := err.(*mysql.MySQLError)
-	return ok && me.Number == uniqueViolation
+	var me *mysql.MySQLError
+	return errors.As(err, &me) && me.Number == uniqueViolation
 }
 
 func (r *EsRepository[K, PK]) GetSnapshot(ctx context.Context, aggregateID K) (eventsourcing.Snapshot[K], error) {
@@ -323,6 +323,8 @@ func (r *EsRepository[K, PK]) getSnapshots(ctx context.Context, discriminator ev
 		}
 		return nil, faults.Errorf("querying snapshots (SQL=%s) (args=%+v): %w", query, args, err)
 	}
+	defer rows.Close()
+
 	snaps := []eventsourcing.Snapshot[K]{}
 	for rows.Next() {
 		snap := eventsourcing.Snapshot[K]{}
@@ -348,12 +350,15 @@ func (r *EsRepository[K, PK]) getSnapshots(ctx context.Context, discriminator ev
 
 		m := eventsourcing.Discriminator{}
 		for _, v := range disc {
-			m[v.Key] = v.Key
+			m[v.Key] = v.Value
 		}
 
 		snap.Discriminator = m
 
 		snaps = append(snaps, snap)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, faults.Errorf("iterating snapshots: %w", err)
 	}
 
 	return snaps, nil
@@ -458,6 +463,10 @@ func (r *EsRepository[K, PK]) Forget(ctx context.Context, req eventsourcing.Forg
 	}
 
 	// forget snapshots
+	if r.snapshotsTable == "" {
+		return nil
+	}
+
 	qry = fmt.Sprintf("SELECT * FROM %s WHERE aggregate_id = ?", r.snapshotsTable)
 	snaps, err := r.getSnapshots(ctx, nil, qry, req.AggregateID.String())
 	if err != nil {
@@ -496,7 +505,7 @@ func (r *EsRepository[K, PK]) GetEvents(ctx context.Context, after, until eventi
 
 	rows, err := r.queryEvents(ctx, disc, query.String(), args...)
 	if err != nil {
-		return nil, faults.Errorf("getting events between ('%d', '%s'] for filter %+v: %w", after, until, filter, err)
+		return nil, faults.Errorf("getting events between ('%s', '%s'] for filter %+v: %w", after, until, filter, err)
 	}
 	if len(rows) == 0 {
 		return nil, nil
@@ -521,12 +530,13 @@ func buildFilter(qry *strings.Builder, prefix string, disc eventsourcing.Discrim
 		conditions = append(conditions, query.String())
 	}
 
-	if filter.Splits > 1 && len(filter.SplitIDs) == 0 {
+	remainders := filter.SplitRemainders()
+	if filter.Splits > 1 && len(remainders) == 0 {
 		conditions = append(conditions, "1 = 0")
-	} else if filter.Splits > 1 && len(filter.SplitIDs) != int(filter.Splits) {
+	} else if filter.Splits > 1 && len(remainders) != int(filter.Splits) {
 		args = append(args, filter.Splits)
 		s := strings.Builder{}
-		for k, v := range filter.SplitIDs {
+		for k, v := range remainders {
 			if k > 0 {
 				s.WriteString(", ")
 			}
@@ -591,6 +601,8 @@ func (r *EsRepository[K, PK]) queryEvents(ctx context.Context, discriminator eve
 		}
 		return nil, faults.Errorf("querying events, query=%s, args=%+v: %w", query, args, err)
 	}
+	defer rows.Close()
+
 	events := []*eventsourcing.Event[K]{}
 	for rows.Next() {
 		event := Event{}
@@ -632,6 +644,10 @@ func (r *EsRepository[K, PK]) queryEvents(ctx context.Context, discriminator eve
 
 		events = append(events, evt)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, faults.Errorf("iterating events: %w", err)
+	}
+
 	return events, nil
 }
 
@@ -699,7 +715,7 @@ func (r *EsRepository[K, PK]) createSchema(dbx *sqlx.DB) error {
 	// check to see if there are new discriminator columns
 	for k := range r.allowedKeys {
 		count = 0
-		err := dbx.Get(&count, "SELECT count(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name=? AND column_name=?", r.eventsTable, k)
+		err := dbx.Get(&count, "SELECT count(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name=? AND column_name=?", r.eventsTable, store.DiscriminatorColumnPrefix+k)
 		if err != nil {
 			return faults.Wrap(err)
 		}
@@ -737,7 +753,7 @@ func (r *EsRepository[K, PK]) createSchema(dbx *sqlx.DB) error {
 		// check to see if there are new discriminator columns
 		for k := range r.allowedKeys {
 			count = 0
-			err := dbx.Get(&count, "SELECT count(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name=? AND column_name=?", r.eventsTable, k)
+			err := dbx.Get(&count, "SELECT count(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name=? AND column_name=?", r.snapshotsTable, store.DiscriminatorColumnPrefix+k)
 			if err != nil {
 				return faults.Wrap(err)
 			}

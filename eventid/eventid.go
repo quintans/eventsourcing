@@ -144,6 +144,8 @@ func (e *EventID) Scan(value any) error {
 			return err
 		}
 		*e = eID
+	default:
+		return faults.Errorf("eventid.Scan: unsupported type %T", value)
 	}
 	return nil
 }

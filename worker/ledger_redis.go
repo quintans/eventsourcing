@@ -20,6 +20,14 @@ const (
 	retries   = 3
 )
 
+// splitWorkers parses the registered worker names. A peer without workers registers an empty string.
+func splitWorkers(s string) []string {
+	if s == "" {
+		return nil
+	}
+	return strings.Split(s, separator)
+}
+
 type RedisLedger struct {
 	pool       []*redis.Client
 	prefix     string
@@ -106,7 +114,7 @@ func (r *RedisLedger) list(ctx context.Context, c *redis.Client) ([]Peer, error)
 		for _, peerID := range peers {
 			go func(m string) {
 				var v string
-				err = retry.Do(
+				err := retry.Do(
 					func() error {
 						var er error
 						v, er = c.Get(ctx, m).Result()
@@ -120,12 +128,11 @@ func (r *RedisLedger) list(ctx context.Context, c *redis.Client) ([]Peer, error)
 		for range peers {
 			r := <-ch
 			if r.Err != nil {
-				allErr = multierror.Append(err, r.Err)
+				allErr = multierror.Append(allErr, r.Err)
 			} else {
-				s := strings.Split(r.Val, separator)
 				peersWorkers = append(peersWorkers, Peer{
 					Name:    r.MemberID,
-					Workers: s,
+					Workers: splitWorkers(r.Val),
 				})
 			}
 		}

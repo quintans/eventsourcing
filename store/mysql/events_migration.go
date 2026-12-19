@@ -33,6 +33,9 @@ func (r *EsRepository[K, PK]) MigrateInPlaceCopyReplace(
 		return faults.New("if snapshot threshold is greather than zero then aggregate factory, rehydrate function and codec must be defined.")
 	}
 
+	// a correct handler replaces every event matching the criteria, so a stream is never selected twice.
+	migrated := map[K]struct{}{}
+
 	// loops until it exhausts all streams with the event that we want to migrate
 	for {
 		// the event to migrate will be replaced by a new one and in this way the migrated aggregate will not be selected in the next loop
@@ -45,16 +48,28 @@ func (r *EsRepository[K, PK]) MigrateInPlaceCopyReplace(
 			return nil
 		}
 
+		last := events[len(events)-1]
+		if _, ok := migrated[last.AggregateID]; ok {
+			return faults.Errorf(
+				"aggregate '%s' was already migrated but still has events matching the criteria: the migration handler must not return events of the kinds being migrated",
+				last.AggregateID,
+			)
+		}
+
 		migration, err := handler(events)
 		if err != nil {
 			return err
 		}
 
-		last := events[len(events)-1]
 		err = r.saveMigration(ctx, targetAggregateKind, last, migration, snapshotThreshold, rehydrateFunc, codec, revision)
-		if !errors.Is(err, eventsourcing.ErrConcurrentModification) {
+		if errors.Is(err, eventsourcing.ErrConcurrentModification) {
+			// the stream changed in the meantime, so we try it again with the fresh events
+			continue
+		}
+		if err != nil {
 			return err
 		}
+		migrated[last.AggregateID] = struct{}{}
 	}
 }
 
@@ -127,14 +142,16 @@ func (r *EsRepository[K, PK]) saveMigration(
 		}
 
 		// delete snapshots
-		qry = fmt.Sprintf("DELETE FROM %s WHERE aggregate_id = ?", r.snapshotsTable)
-		_, err = tx.ExecContext(c, qry, last.AggregateID.String())
-		if err != nil {
-			return faults.Errorf("failed to delete stale snapshots: %w", err)
+		if r.IsSnapshotEnabled() {
+			qry = fmt.Sprintf("DELETE FROM %s WHERE aggregate_id = ?", r.snapshotsTable)
+			_, err = tx.ExecContext(c, qry, last.AggregateID.String())
+			if err != nil {
+				return faults.Errorf("failed to delete stale snapshots: %w", err)
+			}
 		}
 
 		var aggregate eventsourcing.Aggregater[K]
-		if snapshotThreshold > 0 && len(migration) >= int(snapshotThreshold) {
+		if r.IsSnapshotEnabled() && snapshotThreshold > 0 && len(migration) >= int(snapshotThreshold) {
 			t, er := codec.Decode(nil, eventsourcing.DecoderMeta[K]{
 				Kind:        targetAggregateKind,
 				AggregateID: last.AggregateID,
@@ -142,8 +159,15 @@ func (r *EsRepository[K, PK]) saveMigration(
 			if er != nil {
 				return faults.Wrap(er)
 			}
-			aggregate = t.(eventsourcing.Aggregater[K])
+			var ok bool
+			aggregate, ok = t.(eventsourcing.Aggregater[K])
+			if !ok {
+				return faults.Errorf("kind '%s' decoded into %T, which is not an aggregate", targetAggregateKind, t)
+			}
 		}
+
+		// the new events belong to the target aggregate, otherwise the stream could not be loaded as such
+		aggregateKind := util.IfZero(targetAggregateKind, last.AggregateKind)
 
 		// insert new events
 		var lastID eventid.EventID
@@ -155,7 +179,7 @@ func (r *EsRepository[K, PK]) saveMigration(
 				AggregateID:      last.AggregateID.String(),
 				AggregateIDHash:  util.Int32ring(last.AggregateIDHash),
 				AggregateVersion: version,
-				AggregateKind:    last.AggregateKind,
+				AggregateKind:    aggregateKind,
 				Kind:             mig.Kind,
 				Body:             mig.Body,
 				Discriminator:    disc,
@@ -179,7 +203,7 @@ func (r *EsRepository[K, PK]) saveMigration(
 			}
 		}
 
-		if aggregate != nil && r.IsSnapshotEnabled() {
+		if aggregate != nil {
 			body, err := codec.Encode(aggregate)
 			if err != nil {
 				return faults.Errorf("failed to encode aggregate on migration: %w", err)

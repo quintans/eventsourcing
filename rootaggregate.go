@@ -98,7 +98,7 @@ func (a *Registry) PopEvents() []Eventer {
 func (a *Registry) handlerCall(event Eventer) error {
 	handler := a.registry[event.GetKind()]
 	if handler == nil {
-		return faults.Errorf("handler method found for %s: %w", event.GetKind(), ErrHandlerNotFound)
+		return faults.Errorf("no handler registered for %s: %w", event.GetKind(), ErrHandlerNotFound)
 	}
 	handler(event)
 
@@ -141,7 +141,7 @@ func HandlerCall[K ID](a Aggregater[K], event Eventer) error {
 	methodName := "Handle" + name
 	method := reflect.ValueOf(a).MethodByName(methodName)
 	if (method == reflect.Value{}) {
-		return faults.Errorf("handler method found for %s: %w", methodName, ErrHandlerNotFound)
+		return faults.Errorf("handler method %s: %w", methodName, ErrHandlerNotFound)
 	}
 	mt := method.Type()
 	if mt.NumIn() != 1 || !mt.In(0).Implements(eventerInterface) {

@@ -28,7 +28,9 @@ type RunWorker struct {
 	task       Task
 	cancel     context.CancelFunc
 	cancelLock context.CancelFunc
-	mu         sync.RWMutex
+	// run identifies the current execution, so that a late signal from a previous execution does not stop the current one.
+	run uint64
+	mu  sync.RWMutex
 }
 
 func NewRun(logger *slog.Logger, name, group string, locker dist.Locker, task Task) *RunWorker {
@@ -89,16 +91,22 @@ func (w *RunWorker) Start(ctx context.Context) (bool, error) {
 		}
 		w.mu.Lock()
 		w.cancelLock = cancel
+		run := w.start(ctx)
 		w.mu.Unlock()
 		go func() {
+			// the lock was lost or released
 			<-release.Done()
-			w.Stop(context.Background())
+			w.stopRun(context.Background(), run)
 		}()
+		return true, nil
 	}
 
 	w.mu.Lock()
-	w.start(ctx)
-	w.mu.Unlock()
+	defer w.mu.Unlock()
+	// another Start may have won the race since the check above
+	if !w.isRunning() {
+		w.start(ctx)
+	}
 	return true, nil
 }
 
@@ -108,13 +116,23 @@ func (w *RunWorker) Stop(ctx context.Context) {
 	w.mu.Unlock()
 }
 
+// stopRun stops the worker only if it is still in the given execution.
+func (w *RunWorker) stopRun(ctx context.Context, run uint64) {
+	w.mu.Lock()
+	if w.run == run {
+		w.stop(ctx)
+	}
+	w.mu.Unlock()
+}
+
 func (w *RunWorker) stop(ctx context.Context) {
 	if w.isRunning() {
 		w.logger.Info("Stopping worker")
 		w.cancel()
 		if w.locker != nil {
 			err := w.locker.Unlock(ctx)
-			if err != nil {
+			// when the lock is lost, it is already released
+			if err != nil && !errors.Is(err, dist.ErrLockNotHeld) {
 				w.logger.Error("Failed to unlock worker", log.Err(err))
 			}
 			w.cancelLock()
@@ -123,20 +141,25 @@ func (w *RunWorker) stop(ctx context.Context) {
 	}
 }
 
-func (w *RunWorker) start(ctx context.Context) {
+// start launches the task and returns the identifier of this execution. It must be called with the lock held.
+func (w *RunWorker) start(ctx context.Context) uint64 {
 	ctx, cancel := context.WithCancel(ctx)
 
 	w.logger.Info("Starting worker")
 
+	w.run++
+	run := w.run
 	go func() {
 		err := w.task(ctx)
 		if err != nil {
 			w.logger.Error("Error while running", log.Err(err))
-			w.Stop(context.Background())
+			w.stopRun(context.Background(), run)
 			return
 		}
 	}()
 	w.cancel = cancel
+
+	return run
 }
 
 func (w *RunWorker) IsBalanceable() bool {
@@ -166,6 +189,9 @@ func ParseSlots(slots []string) ([]PartitionSlot, error) {
 
 func ParseSlot(slot string) (PartitionSlot, error) {
 	ps := strings.Split(slot, "-")
+	if len(ps) > 2 {
+		return PartitionSlot{}, faults.Errorf("invalid partition slot '%s': expecting <from>-<to> or <partition>", slot)
+	}
 	s := PartitionSlot{}
 	from, err := strconv.Atoi(ps[0])
 	if err != nil {

@@ -26,7 +26,6 @@ import (
 	"github.com/quintans/eventsourcing/eventid"
 	"github.com/quintans/eventsourcing/sink"
 	"github.com/quintans/eventsourcing/store"
-	"github.com/quintans/eventsourcing/util"
 )
 
 const resumeTokenSep = ":"
@@ -199,6 +198,9 @@ func parse(lastResumeToken string) (mysql.Position, error) {
 	}
 
 	s := strings.Split(lastResumeToken, resumeTokenSep)
+	if len(s) != 2 {
+		return mysql.Position{}, faults.Errorf("invalid resume token '%s': expecting <binlog file>%s<position>", lastResumeToken, resumeTokenSep)
+	}
 	pos, err := strconv.ParseUint(s[1], 10, 32)
 	if err != nil {
 		return mysql.Position{}, faults.Errorf("unable to parse '%s' as uint32: %w", s[1], err)
@@ -228,14 +230,16 @@ type binlogHandler[K eventsourcing.ID, PK eventsourcing.IDPt[K]] struct {
 	filter                  *store.Filter
 }
 
-func (h *binlogHandler[K, PK]) OnRow(e *canal.RowsEvent) error {
+func (h *binlogHandler[K, PK]) OnRow(e *canal.RowsEvent) (err error) {
 	if e.Action != canal.InsertAction {
 		return nil
 	}
 
+	// a row that cannot be read must stop the feed, otherwise the event would be silently lost
 	defer func() {
 		if r := recover(); r != nil {
 			h.logger.Error("panic", "recover", r, "stack", string(debug.Stack()))
+			err = faults.Wrap(backoff.Permanent(fmt.Errorf("reading binlog row: %v", r)))
 		}
 	}()
 
@@ -301,11 +305,8 @@ func (h *binlogHandler[K, PK]) accepts(event *eventsourcing.Event[K]) bool {
 		return true
 	}
 
-	if h.filter.Splits > 1 && len(h.filter.SplitIDs) != int(h.filter.Splits) {
-		p := util.CalcPartition(event.AggregateIDHash, h.filter.Splits)
-		if !slices.Contains(h.filter.SplitIDs, p) {
-			return false
-		}
+	if !h.filter.AcceptsSplit(event.AggregateIDHash) {
+		return false
 	}
 
 	if len(h.filter.AggregateKinds) > 0 && !slices.Contains(h.filter.AggregateKinds, event.AggregateKind) {

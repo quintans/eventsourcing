@@ -267,7 +267,7 @@ func (b *WorkBalancer) filterBalancedWorkers() []Worker {
 }
 
 func filterPeerWorkers(peers []Peer, workers []Worker) []Peer {
-	for _, m := range peers {
+	for i, m := range peers {
 		newWorkers := []string{}
 		for _, v := range m.Workers {
 			for _, w := range workers {
@@ -277,7 +277,8 @@ func filterPeerWorkers(peers []Peer, workers []Worker) []Peer {
 				}
 			}
 		}
-		m.Workers = newWorkers
+		// peers is a slice of values, so we must assign by index
+		peers[i].Workers = newWorkers
 	}
 	return peers
 }

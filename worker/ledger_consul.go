@@ -80,17 +80,17 @@ func (c *ConsulLedger) Peers(ctx context.Context) ([]Peer, error) {
 			r.Err = faults.Wrap(r.Err)
 			ch <- r
 		}(peerID)
-		for range peers {
-			r := <-ch
-			if r.Err != nil {
-				allErr = multierror.Append(err, r.Err)
-			} else if r.KVPair != nil {
-				s := strings.Split(string(r.KVPair.Value), ",")
-				peersWorkers = append(peersWorkers, Peer{
-					Name:    r.MemberID,
-					Workers: s,
-				})
-			}
+	}
+	// collect only after all the lookups were launched
+	for range peers {
+		r := <-ch
+		if r.Err != nil {
+			allErr = multierror.Append(allErr, r.Err)
+		} else if r.KVPair != nil {
+			peersWorkers = append(peersWorkers, Peer{
+				Name:    r.MemberID,
+				Workers: splitWorkers(string(r.KVPair.Value)),
+			})
 		}
 	}
 	if allErr != nil {
@@ -109,7 +109,7 @@ func (c *ConsulLedger) Register(ctx context.Context, workers []string) error {
 		c.client.Session().Renew(c.sID, options)
 	}()
 
-	s := strings.Join(workers, ",")
+	s := strings.Join(workers, separator)
 	kv := &api.KVPair{
 		Session: c.sID,
 		Key:     c.name,

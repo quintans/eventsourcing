@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
+	"fmt"
+	"slices"
 	"time"
 
 	"github.com/quintans/eventsourcing"
@@ -77,8 +79,32 @@ type Filter struct {
 	// Discriminator filters on top of discriminator. Every key of the map is ANDed with every OR of the values
 	// eg: [{"geo": "EU"}, {"geo": "USA"}, {"membership": "prime"}] equals to:  geo IN ("EU", "USA") AND membership = "prime"
 	Discriminator DiscriminatorFilter
-	Splits        uint32
-	SplitIDs      []uint32
+	// Splits is the number of slices the event stream is divided into, by aggregate ID hash.
+	Splits uint32
+	// SplitIDs are the slices to select. They are 1-based, in the range [1, Splits],
+	// and match what [util.CalcPartition] returns, for stores and feeds alike.
+	SplitIDs []uint32
+}
+
+// SplitRemainders converts the 1-based SplitIDs into the remainders of
+// 'aggregate_id_hash % Splits' that a store query has to match.
+// Split IDs outside of [1, Splits] select nothing and are dropped.
+func (f Filter) SplitRemainders() []uint32 {
+	out := make([]uint32, 0, len(f.SplitIDs))
+	for _, id := range f.SplitIDs {
+		if id >= 1 && id <= f.Splits {
+			out = append(out, id-1)
+		}
+	}
+	return out
+}
+
+// AcceptsSplit reports whether an aggregate ID hash belongs to one of the selected splits.
+func (f Filter) AcceptsSplit(aggregateIDHash uint32) bool {
+	if f.Splits <= 1 {
+		return true
+	}
+	return slices.Contains(f.SplitIDs, util.CalcPartition(aggregateIDHash, f.Splits))
 }
 
 type FilterOption func(*Filter)
@@ -181,6 +207,8 @@ func (ns *NilString) Scan(value any) error {
 		*ns = NilString(s)
 	case []byte:
 		*ns = NilString(s)
+	default:
+		return fmt.Errorf("NilString.Scan: unsupported type %T", value)
 	}
 	return nil
 }

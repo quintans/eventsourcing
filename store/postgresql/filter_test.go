@@ -25,3 +25,11 @@ func TestEmptyFilterSelection(t *testing.T) {
 		require.Equal(t, " AND 1 = 0", q.String())
 	}
 }
+
+func TestSplitFilterUsesOneBasedSplitIDs(t *testing.T) {
+	var q strings.Builder
+	args := buildFilter(&q, " AND ", nil, store.Filter{Splits: 3, SplitIDs: []uint32{2}}, nil)
+	require.Equal(t, " AND MOD(aggregate_id_hash, $1) IN ($2)", q.String())
+	// split 2 holds the aggregates where hash % 3 == 1
+	require.Equal(t, []any{uint32(3), uint32(1)}, args)
+}

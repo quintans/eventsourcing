@@ -22,7 +22,6 @@ import (
 	"github.com/quintans/eventsourcing/eventid"
 	"github.com/quintans/eventsourcing/sink"
 	"github.com/quintans/eventsourcing/store"
-	"github.com/quintans/eventsourcing/util"
 )
 
 const (
@@ -388,11 +387,8 @@ func (f *Feed[K, PK]) accepts(event *eventsourcing.Event[K]) bool {
 		return true
 	}
 
-	if f.filter.Splits > 1 && len(f.filter.SplitIDs) != int(f.filter.Splits) {
-		p := util.CalcPartition(event.AggregateIDHash, f.filter.Splits)
-		if !slices.Contains(f.filter.SplitIDs, p) {
-			return false
-		}
+	if !f.filter.AcceptsSplit(event.AggregateIDHash) {
+		return false
 	}
 
 	if len(f.filter.AggregateKinds) > 0 && !slices.Contains(f.filter.AggregateKinds, event.AggregateKind) {

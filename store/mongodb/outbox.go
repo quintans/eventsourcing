@@ -58,9 +58,7 @@ func NewOutboxStore[K eventsourcing.ID](client *mongo.Client, database, collecti
 func (r *OutboxRepository[K]) PendingEvents(ctx context.Context, batchSize int) ([]*eventsourcing.Event[K], error) {
 	opts := options.Find().SetSort(bson.D{{Key: "_id", Value: 1}})
 	if batchSize > 0 {
-		opts.SetBatchSize(int32(batchSize))
-	} else {
-		opts.SetBatchSize(-1)
+		opts.SetLimit(int64(batchSize))
 	}
 
 	cursor, err := r.collection().Find(ctx, bson.D{}, opts)
