@@ -75,9 +75,10 @@ func Parse(encoded string) (EventID, error) {
 	if len(encoded) != encodedStringSize {
 		return EventID{}, faults.Errorf("unable to parse event ID '%s'[size=%d]: %w", encoded, len(encoded), ErrInvalidStringSize)
 	}
-	u, err := ulid.Parse(encoded)
+	// the lenient parser accepts any character, turning garbage into a valid looking ID
+	u, err := ulid.ParseStrict(encoded)
 	if err != nil {
-		return EventID{}, err
+		return EventID{}, faults.Errorf("unable to parse event ID '%s': %w", encoded, err)
 	}
 
 	return EventID{u}, nil

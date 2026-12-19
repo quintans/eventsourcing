@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/consul/api"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	testcontainers "github.com/testcontainers/testcontainers-go"
@@ -79,4 +80,33 @@ func TestConsulLedger(t *testing.T) {
 
 	require.NoError(t, ledgers[0].Register(ctx, []string{"a"}))
 	require.Equal(t, []string{"a"}, peerWorkers(t, ledgers[1])[ledgers[0].Name()])
+}
+
+// A ledger whose session is gone, as when consul was unreachable for longer than its TTL, registers again.
+func TestConsulLedgerRecoversALostSession(t *testing.T) {
+	ctx := context.Background()
+	addr := setupConsul(t)
+
+	ledger, err := worker.NewConsulLedger(addr, "recover", 10*time.Second)
+	require.NoError(t, err)
+	observer, err := worker.NewConsulLedger(addr, "recover", 10*time.Second)
+	require.NoError(t, err)
+
+	require.NoError(t, ledger.Register(ctx, []string{"a"}))
+	require.Contains(t, peerWorkers(t, observer), ledger.Name())
+
+	// every session is destroyed, taking the entries of the ledgers with it
+	client, err := api.NewClient(&api.Config{Address: addr})
+	require.NoError(t, err)
+	sessions, _, err := client.Session().List(nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, sessions)
+	for _, s := range sessions {
+		_, err := client.Session().Destroy(s.ID, nil)
+		require.NoError(t, err)
+	}
+	require.NotContains(t, peerWorkers(t, observer), ledger.Name())
+
+	require.NoError(t, ledger.Register(ctx, []string{"a", "b"}))
+	require.Equal(t, []string{"a", "b"}, peerWorkers(t, observer)[ledger.Name()])
 }

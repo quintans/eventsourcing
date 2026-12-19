@@ -94,7 +94,7 @@ func (r *Repository[K, PK]) eventsForMigration(ctx context.Context, aggregateKin
 	// TODO should select by batches
 	// get all events for the aggregate id returned by the subquery
 	query := fmt.Sprintf("SELECT * FROM %s WHERE aggregate_id = (%s) AND migration = 0 ORDER BY aggregate_version ASC", r.cfg.EventsTable, subquery)
-	events, err := r.queryEvents(ctx, nil, query, args...)
+	events, err := r.queryEvents(ctx, query, args...)
 
 	return events, faults.Wrapf(err, "retrieving events for migration")
 }

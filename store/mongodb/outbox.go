@@ -148,12 +148,5 @@ func (r *OutboxRepository[K]) createSchema() error {
 		)
 	}
 
-	for _, c := range cmds {
-		err := db.RunCommand(ctx, c).Err()
-		if err != nil {
-			return faults.Wrapf(err, "running command %+v", c)
-		}
-	}
-
-	return nil
+	return runSchemaCommands(ctx, db, cmds)
 }

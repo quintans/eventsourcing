@@ -157,7 +157,9 @@ func (m *Lock) extend(ctx context.Context) error {
 		return m.touch(ctx, client, m.value, int(m.expiry/time.Millisecond))
 	})
 	if n < m.quorum {
-		return err
+		// Without an error from redis, the key is gone or belongs to another: the lock was lost.
+		// Reporting success here would leave the holder working without the lock.
+		return faults.Errorf("%w: %w", ErrExtendFailed, errors.Join(dist.ErrLockNotHeld, err))
 	}
 	now := time.Now()
 	until := now.Add(m.expiry - now.Sub(start) - time.Duration(int64(float64(m.expiry)*m.factor)))

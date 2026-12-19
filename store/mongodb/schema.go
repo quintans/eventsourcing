@@ -2,10 +2,12 @@ package mongodb
 
 import (
 	"context"
+	"errors"
 	"slices"
 
 	"github.com/quintans/faults"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
 func (r *EsRepository[K, PK]) createSchema(ctx context.Context) error {
@@ -85,8 +87,23 @@ func (r *EsRepository[K, PK]) createSchema(ctx context.Context) error {
 			})
 	}
 
+	return runSchemaCommands(ctx, db, cmds)
+}
+
+const mongoNamespaceExists = 48
+
+// runSchemaCommands runs the commands that create collections and indexes.
+//
+// Several instances of a service can start at the same time, and all of them find the collection missing.
+// The ones that lose the race to create it must carry on, so that the collection ends up with its indexes
+// even if the winner stops before creating them. Creating an index that exists does nothing.
+func runSchemaCommands(ctx context.Context, db *mongo.Database, cmds []bson.D) error {
 	for _, c := range cmds {
 		err := db.RunCommand(ctx, c).Err()
+		var cmdErr mongo.CommandError
+		if errors.As(err, &cmdErr) && cmdErr.Code == mongoNamespaceExists {
+			continue
+		}
 		if err != nil {
 			return faults.Wrapf(err, "running command %+v", c)
 		}
