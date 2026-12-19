@@ -55,7 +55,7 @@ func (c *InTxHandlerContext[K]) Event() *eventsourcing.Event[K] {
 type Event struct {
 	ID               string             `bson:"_id,omitempty"`
 	AggregateID      string             `bson:"aggregate_id,omitempty"`
-	AggregateIDHash  int32              `bson:"aggregate_id_hash,omitempty"`
+	AggregateIDHash  int32              `bson:"aggregate_id_hash"`
 	AggregateVersion uint32             `bson:"aggregate_version,omitempty"`
 	AggregateKind    eventsourcing.Kind `bson:"aggregate_kind,omitempty"`
 	Kind             eventsourcing.Kind `bson:"kind,omitempty"`

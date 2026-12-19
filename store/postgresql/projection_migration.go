@@ -114,7 +114,9 @@ func (r *EsRepository[K, PK]) migrateProjection(
 					return r.processAggregate(ctx, migrater, aggregateID, getByID)
 				},
 				retry.Attempts(retries),
-				retry.RetryIf(isDup),
+				retry.RetryIf(func(err error) bool {
+					return errors.Is(err, eventsourcing.ErrConcurrentModification)
+				}),
 			)
 		})
 		if err != nil {
@@ -192,7 +194,7 @@ func (r *EsRepository[K, PK]) distinctAggregates(
 		args := []any{aggregateKind}
 		var query strings.Builder
 		// get the id of the aggregate, paginating by aggregate ID
-		query.WriteString("SELECT DISTINCT aggregate_id FROM " + r.eventsTable + " WHERE aggregate_kind = $1 AND migration = 0")
+		query.WriteString("SELECT DISTINCT aggregate_id FROM " + r.EventsTable() + " WHERE aggregate_kind = $1 AND migration = 0")
 		if aggregateID != "" {
 			args = append(args, aggregateID)
 			query.WriteString(" AND aggregate_id > $" + strconv.Itoa(len(args)))
@@ -227,7 +229,7 @@ func (r *EsRepository[K, PK]) addNoOp(ctx context.Context, am store.AggregateMet
 	aggID := am.ID.String()
 	id := eventid.NewAfterTime(am.UpdatedAt)
 	tx := store.TxFromContext(ctx)
-	err := r.saveEvent(ctx, tx, &Event{
+	err := r.InsertEvent(ctx, tx, &Event{
 		ID:               id,
 		AggregateID:      aggID,
 		AggregateIDHash:  util.HashToInt(aggID),

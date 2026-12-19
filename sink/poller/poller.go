@@ -19,7 +19,8 @@ const (
 )
 
 type Repository[K eventsourcing.ID] interface {
-	PendingEvents(ctx context.Context, batchSize int) ([]*eventsourcing.Event[K], error)
+	// PendingEvents returns the events matching the filter that were not yet forwarded, oldest first.
+	PendingEvents(ctx context.Context, batchSize int, filter store.Filter) ([]*eventsourcing.Event[K], error)
 	AfterSink(ctx context.Context, eID eventid.EventID) error
 }
 
@@ -50,6 +51,7 @@ func WithLimit[K eventsourcing.ID](limit int) Option[K] {
 	}
 }
 
+// WithSplits restricts the poller to the events of the given splits. The split IDs are 1-based.
 func WithSplits[K eventsourcing.ID](splits uint32, splitIDs []uint32) Option[K] {
 	return func(p *Poller[K]) {
 		p.splits = splits
@@ -136,9 +138,17 @@ func (p *Poller[K]) pull(ctx context.Context, sinker sink.Sinker[K]) {
 }
 
 func (p *Poller[K]) catchUp(ctx context.Context, sinker sink.Sinker[K]) error {
+	// a poller only handles the events for its filter, leaving the others in the outbox for the poller they belong to
+	filter := store.Filter{
+		AggregateKinds: p.aggregateKinds,
+		Discriminator:  p.discriminator,
+		Splits:         p.splits,
+		SplitIDs:       p.splitIDs,
+	}
+
 	loop := true
 	for loop {
-		events, err := p.store.PendingEvents(ctx, p.limit)
+		events, err := p.store.PendingEvents(ctx, p.limit, filter)
 		if err != nil {
 			return faults.Wrap(err)
 		}

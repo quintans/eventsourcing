@@ -25,8 +25,12 @@ type pending struct {
 	ID string `bson:"_id,omitempty"`
 }
 
+// Outbox is an event waiting to be forwarded. It carries the fields of the event that a poller can filter on.
 type Outbox struct {
-	ID string `bson:"_id,omitempty"`
+	ID              string             `bson:"_id,omitempty"`
+	AggregateIDHash int32              `bson:"aggregate_id_hash"`
+	AggregateKind   eventsourcing.Kind `bson:"aggregate_kind,omitempty"`
+	Discriminator   bson.M             `bson:"discriminator,omitempty"`
 }
 
 type OutboxRepository[K eventsourcing.ID] struct {
@@ -55,13 +59,14 @@ func NewOutboxStore[K eventsourcing.ID](client *mongo.Client, database, collecti
 	return r, nil
 }
 
-func (r *OutboxRepository[K]) PendingEvents(ctx context.Context, batchSize int) ([]*eventsourcing.Event[K], error) {
+// PendingEvents returns the events matching the filter that were not yet forwarded, oldest first.
+func (r *OutboxRepository[K]) PendingEvents(ctx context.Context, batchSize int, filter store.Filter) ([]*eventsourcing.Event[K], error) {
 	opts := options.Find().SetSort(bson.D{{Key: "_id", Value: 1}})
 	if batchSize > 0 {
 		opts.SetLimit(int64(batchSize))
 	}
 
-	cursor, err := r.collection().Find(ctx, bson.D{}, opts)
+	cursor, err := r.collection().Find(ctx, buildFilter(nil, filter, bson.D{}), opts)
 	if err != nil {
 		if err == mongo.ErrNoDocuments {
 			return nil, nil
@@ -115,7 +120,10 @@ func OutboxInsertHandler[K eventsourcing.ID](database, collName string) store.In
 		event := c.Event()
 		coll := sess.Client().Database(database).Collection(collName)
 		_, err := coll.InsertOne(ctx, Outbox{
-			ID: event.ID.String(),
+			ID:              event.ID.String(),
+			AggregateIDHash: int32(event.AggregateIDHash),
+			AggregateKind:   event.AggregateKind,
+			Discriminator:   fromDiscriminator(event.Discriminator),
 		})
 		return faults.Wrap(err)
 	}

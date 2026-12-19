@@ -1,10 +1,9 @@
-package mysql
+package sqlstore
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/quintans/faults"
@@ -15,7 +14,7 @@ import (
 	"github.com/quintans/eventsourcing/util"
 )
 
-func (r *EsRepository[K, PK]) MigrateInPlaceCopyReplace(
+func (r *Repository[K, PK]) MigrateInPlaceCopyReplace(
 	ctx context.Context,
 	revision int,
 	snapshotThreshold uint32,
@@ -23,23 +22,23 @@ func (r *EsRepository[K, PK]) MigrateInPlaceCopyReplace(
 	codec eventsourcing.Codec[K],
 	handler eventsourcing.MigrationHandler[K],
 	targetAggregateKind eventsourcing.Kind,
-	aggregateKind eventsourcing.Kind,
-	eventTypeCriteria ...eventsourcing.Kind,
+	originalAggregateKind eventsourcing.Kind,
+	originalEventTypeCriteria ...eventsourcing.Kind,
 ) error {
 	if revision < 1 {
 		return faults.New("revision must be greater than zero")
 	}
 	if snapshotThreshold > 0 && (rehydrateFunc == nil || codec == nil) {
-		return faults.New("if snapshot threshold is greather than zero then aggregate factory, rehydrate function and codec must be defined.")
+		return faults.New("if snapshot threshold is greater than zero then aggregate factory, rehydrate function and codec must be defined.")
 	}
 
 	// a correct handler replaces every event matching the criteria, so a stream is never selected twice.
 	migrated := map[K]struct{}{}
 
-	// loops until it exhausts all streams with the event that we want to migrate
+	// loops until it exhausts all streams (aggregates) with the event that we want to migrate
 	for {
 		// the event to migrate will be replaced by a new one and in this way the migrated aggregate will not be selected in the next loop
-		events, err := r.eventsForMigration(ctx, aggregateKind, eventTypeCriteria)
+		events, err := r.eventsForMigration(ctx, originalAggregateKind, originalEventTypeCriteria)
 		if err != nil {
 			return err
 		}
@@ -73,7 +72,7 @@ func (r *EsRepository[K, PK]) MigrateInPlaceCopyReplace(
 	}
 }
 
-func (r *EsRepository[K, PK]) eventsForMigration(ctx context.Context, aggregateKind eventsourcing.Kind, eventTypeCriteria []eventsourcing.Kind) ([]*eventsourcing.Event[K], error) {
+func (r *Repository[K, PK]) eventsForMigration(ctx context.Context, aggregateKind eventsourcing.Kind, eventTypeCriteria []eventsourcing.Kind) ([]*eventsourcing.Event[K], error) {
 	if aggregateKind == "" {
 		return nil, faults.New("aggregate type needs to be specified")
 	}
@@ -82,26 +81,25 @@ func (r *EsRepository[K, PK]) eventsForMigration(ctx context.Context, aggregateK
 	}
 
 	args := []any{aggregateKind}
-	var subquery strings.Builder
-	// get the id of the aggregate
-	subquery.WriteString(fmt.Sprintf("SELECT aggregate_id FROM %s WHERE aggregate_kind = ? AND migration = 0 AND (", r.eventsTable))
-	for k, v := range eventTypeCriteria {
-		if k > 0 {
-			subquery.WriteString(" OR ")
-		}
+	for _, v := range eventTypeCriteria {
 		args = append(args, v)
-		subquery.WriteString("kind = ?")
 	}
-	subquery.WriteString(") ORDER BY id ASC LIMIT 1")
+	// get the id of the aggregate
+	subquery := fmt.Sprintf(
+		"SELECT aggregate_id FROM %s WHERE aggregate_kind = ? AND migration = 0 AND (%s) ORDER BY id ASC LIMIT 1",
+		r.cfg.EventsTable,
+		orConditions("kind = ?", len(eventTypeCriteria)),
+	)
 
+	// TODO should select by batches
 	// get all events for the aggregate id returned by the subquery
-	query := fmt.Sprintf("SELECT * FROM %s WHERE aggregate_id = (%s) AND migration = 0 ORDER BY aggregate_version ASC", r.eventsTable, subquery.String())
+	query := fmt.Sprintf("SELECT * FROM %s WHERE aggregate_id = (%s) AND migration = 0 ORDER BY aggregate_version ASC", r.cfg.EventsTable, subquery)
 	events, err := r.queryEvents(ctx, nil, query, args...)
 
 	return events, faults.Wrapf(err, "retrieving events for migration")
 }
 
-func (r *EsRepository[K, PK]) saveMigration(
+func (r *Repository[K, PK]) saveMigration(
 	ctx context.Context,
 	targetAggregateKind eventsourcing.Kind,
 	last *eventsourcing.Event[K],
@@ -113,17 +111,18 @@ func (r *EsRepository[K, PK]) saveMigration(
 ) error {
 	version := last.AggregateVersion
 	gen := eventid.NewGenerator(last.CreatedAt)
+	aggID := last.AggregateID.String()
+	aggIDHash := util.Int32ring(last.AggregateIDHash)
 
 	return r.WithTx(ctx, func(c context.Context, tx store.Session) error {
 		now := time.Now().UTC()
 		// invalidate event, making sure that no other event was added in the meantime
 		version++
-		id := gen.NewID()
 		disc := r.discriminatorMerge(ctx, store.OnPersist)
-		err := r.saveEvent(c, tx, &Event{
-			ID:               id,
-			AggregateID:      last.AggregateID.String(),
-			AggregateIDHash:  util.Int32ring(last.AggregateIDHash),
+		err := r.InsertEvent(c, tx, &Event{
+			ID:               gen.NewID(),
+			AggregateID:      aggID,
+			AggregateIDHash:  aggIDHash,
 			AggregateVersion: version,
 			AggregateKind:    last.AggregateKind,
 			Kind:             eventsourcing.InvalidatedKind, // for this kind, the missing event fields do not need to be populated
@@ -135,22 +134,23 @@ func (r *EsRepository[K, PK]) saveMigration(
 		}
 
 		// invalidate all active events
-		qry := fmt.Sprintf("UPDATE %s SET migration = ? WHERE aggregate_id = ? AND migration = 0", r.eventsTable)
-		_, err = tx.ExecContext(c, qry, revision, last.AggregateID.String())
+		qry := fmt.Sprintf("UPDATE %s SET migration = ? WHERE aggregate_id = ? AND migration = 0", r.cfg.EventsTable)
+		_, err = tx.ExecContext(c, tx.Rebind(qry), revision, aggID)
 		if err != nil {
 			return faults.Errorf("failed to invalidate events: %w", err)
 		}
 
 		// delete snapshots
 		if r.IsSnapshotEnabled() {
-			qry = fmt.Sprintf("DELETE FROM %s WHERE aggregate_id = ?", r.snapshotsTable)
-			_, err = tx.ExecContext(c, qry, last.AggregateID.String())
+			qry = fmt.Sprintf("DELETE FROM %s WHERE aggregate_id = ?", r.cfg.SnapshotsTable)
+			_, err = tx.ExecContext(c, tx.Rebind(qry), aggID)
 			if err != nil {
 				return faults.Errorf("failed to delete stale snapshots: %w", err)
 			}
 		}
 
 		var aggregate eventsourcing.Aggregater[K]
+		// is over snapshot threshold?
 		if r.IsSnapshotEnabled() && snapshotThreshold > 0 && len(migration) >= int(snapshotThreshold) {
 			t, er := codec.Decode(nil, eventsourcing.DecoderMeta[K]{
 				Kind:        targetAggregateKind,
@@ -176,8 +176,8 @@ func (r *EsRepository[K, PK]) saveMigration(
 			lastID = gen.NewID()
 			event := &Event{
 				ID:               lastID,
-				AggregateID:      last.AggregateID.String(),
-				AggregateIDHash:  util.Int32ring(last.AggregateIDHash),
+				AggregateID:      aggID,
+				AggregateIDHash:  aggIDHash,
 				AggregateVersion: version,
 				AggregateKind:    aggregateKind,
 				Kind:             mig.Kind,
@@ -186,13 +186,12 @@ func (r *EsRepository[K, PK]) saveMigration(
 				CreatedAt:        now,
 				Migrated:         true,
 			}
-			err = r.saveEvent(c, tx, event)
+			err = r.InsertEvent(c, tx, event)
 			if err != nil {
 				return err
 			}
 			if aggregate != nil {
-				event.ID = lastID
-				evt, err := event.toEventSourcingEvent[K, PK]()
+				evt, err := toEvent[K, PK](event)
 				if err != nil {
 					return err
 				}
@@ -209,13 +208,13 @@ func (r *EsRepository[K, PK]) saveMigration(
 				return faults.Errorf("failed to encode aggregate on migration: %w", err)
 			}
 
-			err = r.saveSnapshot(c, tx, &Snapshot{
+			err = r.insertSnapshot(c, tx, &Snapshot{
 				ID:               lastID,
-				AggregateID:      last.AggregateID.String(),
+				AggregateID:      aggID,
 				AggregateVersion: version,
 				AggregateKind:    aggregate.GetKind(),
 				Body:             body,
-				CreatedAt:        time.Now().UTC(),
+				CreatedAt:        now,
 				Discriminator:    disc,
 			})
 			if err != nil {
