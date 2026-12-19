@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"log/slog"
 	"runtime/debug"
@@ -92,6 +91,7 @@ func NewFeed[K eventsourcing.ID, PK eventsourcing.IDPt[K]](logger *slog.Logger, 
 
 func (f *Feed[K, PK]) Run(ctx context.Context) error {
 	f.logger.Info("Starting Feed", "eventsTable", f.eventsTable)
+	// the binlog position of the last delivered transaction, in all partitions
 	var lastResumePosition mysql.Position
 	var lastResumeToken []byte
 	err := f.sinker.ResumeTokens(ctx, func(resumeToken encoding.Base64) error {
@@ -109,22 +109,6 @@ func (f *Feed[K, PK]) Run(ctx context.Context) error {
 		return err
 	}
 
-	c, err := f.newCanal()
-	if err != nil {
-		return err
-	}
-
-	var mu sync.Mutex
-	var canalClosed bool
-	go func() {
-		<-ctx.Done()
-		f.logger.Info("closing channel on context cancel...")
-		mu.Lock()
-		canalClosed = true
-		c.Close()
-		mu.Unlock()
-	}()
-
 	// TODO should be configurable
 	b := backoff.NewExponentialBackOff()
 	b.MaxElapsedTime = f.backoffMaxElapsedTime
@@ -134,37 +118,72 @@ func (f *Feed[K, PK]) Run(ctx context.Context) error {
 		sinker:          f.sinker,
 		lastResumeToken: lastResumeToken,
 		backoff:         b,
-		chanel:          c,
 		eventsTable:     f.eventsTable,
 		filter:          f.filter,
 	}
-	c.SetEventHandler(blh)
+
+	// the canal being run, so that it can be closed when the context is done
+	var mu sync.Mutex
+	var current *canal.Canal
+	stop := context.AfterFunc(ctx, func() {
+		f.logger.Info("closing canal on context cancel...")
+		mu.Lock()
+		defer mu.Unlock()
+		if current != nil {
+			current.Close()
+			current = nil
+		}
+	})
+	defer stop()
 
 	return backoff.Retry(func() error {
-		var err error
-		if lastResumePosition.Name == "" {
+		// A canal cannot be run again once it stops, so every attempt has its own,
+		// resuming after the last transaction that was delivered.
+		pos, err := parse(string(blh.lastResumeToken))
+		if err != nil {
+			return backoff.Permanent(err)
+		}
+		// drop the rows of a transaction that was interrupted. They will be read again.
+		blh.events = nil
+
+		c, err := f.newCanal()
+		if err != nil {
+			return err
+		}
+		c.SetEventHandler(blh)
+
+		mu.Lock()
+		if ctx.Err() != nil {
+			mu.Unlock()
+			c.Close()
+			return nil
+		}
+		current = c
+		mu.Unlock()
+
+		if pos.Name == "" {
 			f.logger.Info("Starting feeding from the beginning")
 			err = c.Run()
 		} else {
-			f.logger.Info("Starting feeding",
-				"from", lastResumePosition)
-			err = c.RunFrom(lastResumePosition)
+			f.logger.Info("Starting feeding", "from", pos)
+			err = c.RunFrom(pos)
+		}
+
+		mu.Lock()
+		if current == c {
+			c.Close()
+			current = nil
+		}
+		mu.Unlock()
+
+		// shutting down
+		if ctx.Err() != nil {
+			return nil
 		}
 		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				return nil
-			}
-
-			mu.Lock()
-			if canalClosed {
-				mu.Unlock()
-				return nil
-			}
-			mu.Unlock()
-
 			return faults.Wrap(err)
 		}
-		return nil
+		return faults.New("binlog sync stopped unexpectedly")
 	}, b)
 }
 
@@ -225,7 +244,6 @@ type binlogHandler[K eventsourcing.ID, PK eventsourcing.IDPt[K]] struct {
 	sinker                  sink.Sinker[K]
 	lastResumeToken         []byte
 	backoff                 *backoff.ExponentialBackOff
-	chanel                  *canal.Canal
 	eventsTable             string
 	filter                  *store.Filter
 }
