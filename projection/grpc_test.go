@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/quintans/eventsourcing"
+	pb "github.com/quintans/eventsourcing/api/proto"
 	"github.com/quintans/eventsourcing/eventid"
 	"github.com/quintans/eventsourcing/store"
 	"github.com/quintans/eventsourcing/util/ids"
@@ -59,4 +60,35 @@ func TestGrpcRepositoryRoundTrip(t *testing.T) {
 	require.Equal(t, filter, repo.filter)
 
 	require.NoError(t, client.Close())
+}
+
+type slowEventsRepository struct{}
+
+func (slowEventsRepository) GetEvents(ctx context.Context, _, _ eventid.EventID, _ int, _ store.Filter) ([]*eventsourcing.Event[ids.AggID], error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestGrpcRepositoryTimesOut(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go func() { _ = ServeGrpc[ids.AggID](t.Context(), lis, slowEventsRepository{}) }()
+
+	client, err := NewGrpcRepository[ids.AggID](lis.Addr().String(), WithGrpcTimeout(50*time.Millisecond))
+	require.NoError(t, err)
+	defer client.Close()
+
+	start := time.Now()
+	_, err = client.GetEvents(t.Context(), eventid.Zero, eventid.New(), 10, store.Filter{})
+	require.Error(t, err)
+	require.Less(t, time.Since(start), 5*time.Second)
+}
+
+func TestGrpcServerRejectsInvalidEventIDs(t *testing.T) {
+	server := &GrpcServer[ids.AggID]{store: &fakeEventsRepository{}}
+
+	_, err := server.GetEvents(t.Context(), &pb.GetEventsRequest{AfterEventId: "bad"})
+	require.Error(t, err)
+	_, err = server.GetEvents(t.Context(), &pb.GetEventsRequest{UntilEventId: "bad"})
+	require.Error(t, err)
 }

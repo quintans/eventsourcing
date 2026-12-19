@@ -17,7 +17,8 @@ func New() AggID {
 }
 
 func Parse(s string) (AggID, error) {
-	id, err := ulid.Parse(s)
+	// the lenient parser accepts any character, turning garbage into a valid looking ID
+	id, err := ulid.ParseStrict(s)
 	return AggID(id), err
 }
 
@@ -26,8 +27,7 @@ func (id AggID) String() string {
 }
 
 func (id *AggID) UnmarshalText(v []byte) error {
-	var u ulid.ULID
-	err := u.UnmarshalText([]byte(v))
+	u, err := ulid.ParseStrict(string(v))
 	if err != nil {
 		return faults.Wrap(err)
 	}

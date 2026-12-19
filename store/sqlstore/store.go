@@ -6,6 +6,7 @@ package sqlstore
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strconv"
 	"strings"
@@ -381,7 +382,7 @@ func (r *Repository[K, PK]) GetAggregateEvents(ctx context.Context, aggregateID 
 	}
 	query.WriteString(" ORDER BY aggregate_version ASC")
 
-	events, err := r.queryEvents(ctx, disc, query.String(), args...)
+	events, err := r.queryEvents(ctx, query.String(), args...)
 	if err != nil {
 		return nil, faults.Errorf("getting events for aggregate '%s': %w", aggregateID, err)
 	}
@@ -394,7 +395,7 @@ func (r *Repository[K, PK]) Forget(ctx context.Context, request eventsourcing.Fo
 
 	// forget events
 	query := fmt.Sprintf("SELECT * FROM %s WHERE aggregate_id = ? AND kind = ?", r.cfg.EventsTable)
-	events, err := r.queryEvents(ctx, nil, query, request.AggregateID.String(), request.EventKind)
+	events, err := r.queryEvents(ctx, query, request.AggregateID.String(), request.EventKind)
 	if err != nil {
 		return faults.Errorf("getting events for aggregate '%s' and event kind '%s': %w", request.AggregateID, request.EventKind, err)
 	}
@@ -454,7 +455,7 @@ func (r *Repository[K, PK]) GetEvents(ctx context.Context, after, until eventid.
 		query.WriteString(strconv.Itoa(batchSize))
 	}
 
-	rows, err := r.queryEvents(ctx, disc, query.String(), args...)
+	rows, err := r.queryEvents(ctx, query.String(), args...)
 	if err != nil {
 		return nil, faults.Errorf("getting events between ('%s', '%s'] for filter %+v: %w", after, until, filter, err)
 	}
@@ -479,7 +480,7 @@ func (r *Repository[K, PK]) GetPendingEvents(ctx context.Context, outboxTable st
 		query.WriteString(strconv.Itoa(batchSize))
 	}
 
-	rows, err := r.queryEvents(ctx, nil, query.String(), args...)
+	rows, err := r.queryEvents(ctx, query.String(), args...)
 	if err != nil {
 		return nil, faults.Errorf("getting pending events for filter %+v: %w", filter, err)
 	}
@@ -499,7 +500,7 @@ func (r *Repository[K, PK]) GetEventsByRawIDs(ctx context.Context, ids []string)
 		return nil, faults.Errorf("getting events (IDs=%v): %w", ids, err)
 	}
 
-	return r.queryEvents(ctx, nil, qry, args...)
+	return r.queryEvents(ctx, qry, args...)
 }
 
 // buildFilter appends the conditions of the filter to the query, using the '?' bind variable, and returns the arguments.
@@ -555,11 +556,11 @@ func orConditions(condition string, n int) string {
 	return strings.TrimSuffix(strings.Repeat(condition+" OR ", n), " OR ")
 }
 
-func (r *Repository[K, PK]) queryEvents(ctx context.Context, discriminator eventsourcing.Discriminator, query string, args ...any) ([]*eventsourcing.Event[K], error) {
+// queryEvents runs the query and returns the events with all their discriminators, whatever the filter of the query.
+func (r *Repository[K, PK]) queryEvents(ctx context.Context, query string, args ...any) ([]*eventsourcing.Event[K], error) {
 	columns := []string{eventCols}
-	keys := make([]string, 0, len(discriminator))
-	for k := range discriminator {
-		keys = append(keys, k)
+	keys := r.DiscriminatorKeys()
+	for _, k := range keys {
 		columns = append(columns, store.DiscriminatorColumnPrefix+k)
 	}
 	query = strings.Replace(query, "SELECT *", fmt.Sprintf("SELECT %s", strings.Join(columns, ", ")), 1)
@@ -586,7 +587,8 @@ func (r *Repository[K, PK]) queryEvents(ctx context.Context, discriminator event
 			&event.Migration,
 			&event.Migrated,
 		}
-		values := make([]string, len(keys))
+		// an event saved without a discriminator has no value for it
+		values := make([]sql.NullString, len(keys))
 		for i := range keys {
 			dest = append(dest, &values[i])
 		}
@@ -598,7 +600,9 @@ func (r *Repository[K, PK]) queryEvents(ctx context.Context, discriminator event
 
 		event.Discriminator = eventsourcing.Discriminator{}
 		for i, k := range keys {
-			event.Discriminator[k] = values[i]
+			if values[i].Valid {
+				event.Discriminator[k] = values[i].String
+			}
 		}
 
 		evt, err := toEvent[K, PK](&event)
