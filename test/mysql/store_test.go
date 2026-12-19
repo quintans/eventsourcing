@@ -308,6 +308,7 @@ func TestListenerWithDiscriminator(t *testing.T) {
 		mysql.WithEventsTable[ids.AggID](eventsTable),
 		mysql.WithSnapshotsTable[ids.AggID](snapshotsTable),
 		mysql.WithTxHandler(mysql.OutboxInsertHandler[ids.AggID](outboxTable)),
+		mysql.WithDiscriminatorKeys[ids.AggID](key),
 		mysql.WithDiscriminatorHook[ids.AggID](func(c *store.DiscriminatorHookContext) eventsourcing.Discriminator {
 			ctx := c.Context()
 			val := ctx.Value(key).(string)

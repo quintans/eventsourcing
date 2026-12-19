@@ -3,6 +3,7 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 
 	"github.com/jmoiron/sqlx"
@@ -50,8 +51,8 @@ func NewKVStore(db *sql.DB, table string) (KVStore, error) {
 func (r KVStore) Get(ctx context.Context, key string) (string, error) {
 	row := kvStoreRow{}
 	if err := r.Session(ctx).GetContext(ctx, &row, fmt.Sprintf("SELECT value FROM %s WHERE id = ?", r.tableName), key); err != nil {
-		if err == sql.ErrNoRows {
-			return "", nil
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", faults.Wrap(store.ErrResumeTokenNotFound)
 		}
 		return "", faults.Errorf("getting value for key '%s': %w", key, err)
 	}
@@ -65,7 +66,7 @@ func (m KVStore) Put(ctx context.Context, key string, value string) error {
 	}
 	return m.WithTx(ctx, func(ctx context.Context, tx store.Session) error {
 		_, err := tx.ExecContext(ctx, fmt.Sprintf("INSERT INTO %s(id, value) VALUES(?, ?) ON DUPLICATE KEY UPDATE value = ?", m.tableName), key, value, value)
-		return faults.Wrapf(err, "setting value '%s' for key '%s': %w", value, key, err)
+		return faults.Wrapf(err, "setting value '%s' for key '%s'", value, key)
 	})
 }
 

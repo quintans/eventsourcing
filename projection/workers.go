@@ -24,7 +24,6 @@ func PartitionedWorkers[K eventsourcing.ID](
 	esRepo EventsRepository[K],
 	projection Projection[K],
 	splits int,
-	splitIds []int,
 	resumeStore store.KVStore,
 ) ([]*worker.RunWorker, error) {
 	return PartitionedCompetingWorkers(

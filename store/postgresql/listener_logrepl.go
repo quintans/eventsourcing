@@ -2,7 +2,6 @@ package postgresql
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"slices"
@@ -22,7 +21,6 @@ import (
 	"github.com/quintans/eventsourcing/eventid"
 	"github.com/quintans/eventsourcing/sink"
 	"github.com/quintans/eventsourcing/store"
-	"github.com/quintans/eventsourcing/util"
 )
 
 const (
@@ -83,10 +81,18 @@ func NewFeed[K eventsourcing.ID, PK eventsourcing.IDPt[K]](connString string, sl
 	return f, nil
 }
 
-// Run listens to replication logs and pushes them to sinker
+// Run listens to replication logs and pushes them to sinker.
+//
+// The events of a transaction are forwarded when the transaction commits. The resume token is the end of the last
+// transaction that was completely forwarded, so, after a restart, PostgreSQL sends again every transaction committed
+// after that point, whatever the position of its changes in the log. A transaction interrupted halfway is sent again
+// from its first event.
+//
+// If the connection is lost, it reconnects and resumes, until the backoff is exhausted.
+//
 // https://github.com/jackc/pglogrepl/blob/master/example/pglogrepl_demo/main.go
 func (f *Feed[K, PK]) Run(ctx context.Context) error {
-	var lastResumeToken pglogrepl.LSN // from the last position
+	var clientXLogPos pglogrepl.LSN // from the last position
 	err := f.sinker.ResumeTokens(ctx, func(resumeToken encoding.Base64) error {
 		xLogPos, err := pglogrepl.ParseLSN(resumeToken.AsString())
 		if err != nil {
@@ -95,8 +101,8 @@ func (f *Feed[K, PK]) Run(ctx context.Context) error {
 
 		// looking for the highest sequence in all partitions.
 		// Sending a message to partitions is done synchronously and in order, so we should start from the last successful sent message.
-		if xLogPos > lastResumeToken {
-			lastResumeToken = xLogPos
+		if xLogPos > clientXLogPos {
+			clientXLogPos = xLogPos
 		}
 		return nil
 	})
@@ -104,6 +110,20 @@ func (f *Feed[K, PK]) Run(ctx context.Context) error {
 		return faults.Wrap(err)
 	}
 
+	b := backoff.NewExponentialBackOff()
+	b.MaxElapsedTime = f.backoffMaxElapsedTime
+
+	return backoff.Retry(func() error {
+		err := f.stream(ctx, &clientXLogPos, b)
+		if err != nil && ctx.Err() != nil {
+			return backoff.Permanent(err)
+		}
+		return err
+	}, b)
+}
+
+// stream connects and forwards the transactions committed after clientXLogPos, keeping it up to date.
+func (f *Feed[K, PK]) stream(ctx context.Context, clientXLogPos *pglogrepl.LSN, b *backoff.ExponentialBackOff) error {
 	conn, err := pgconn.Connect(ctx, f.dburl)
 	if err != nil {
 		return faults.Errorf("failed to connect to PostgreSQL server: %w", err)
@@ -127,190 +147,191 @@ func (f *Feed[K, PK]) Run(ctx context.Context) error {
 	}
 
 	pluginArguments := []string{"proto_version '1'", fmt.Sprintf("publication_names '%s'", f.publicationName)}
-	if err = pglogrepl.StartReplication(ctx, conn, slotName, lastResumeToken, pglogrepl.StartReplicationOptions{PluginArgs: pluginArguments}); err != nil {
+	if err = pglogrepl.StartReplication(ctx, conn, slotName, *clientXLogPos, pglogrepl.StartReplicationOptions{PluginArgs: pluginArguments}); err != nil {
 		return faults.Errorf("StartReplication failed: %w", err)
 	}
 
-	clientXLogPos := lastResumeToken
 	standbyMessageTimeout := time.Second * 10
 	nextStandbyMessageDeadline := time.Now().Add(standbyMessageTimeout)
 
-	b := backoff.NewExponentialBackOff()
-	b.MaxElapsedTime = f.backoffMaxElapsedTime
+	relations := map[uint32]*pglogrepl.RelationMessageV2{}
+	typeMap := pgtype.NewMap()
+	inStream := false
+	// the events of the transaction being received
+	var events []*eventsourcing.Event[K]
+	inTx := false
 
-	return backoff.Retry(func() error {
-		relationsV2 := map[uint32]*pglogrepl.RelationMessageV2{}
-		typeMap := pgtype.NewMap()
-		inStream := false
-
-		for {
-			if time.Now().After(nextStandbyMessageDeadline) {
-				err = pglogrepl.SendStandbyStatusUpdate(ctx, conn, pglogrepl.StandbyStatusUpdate{WALWritePosition: clientXLogPos})
-				if err != nil {
-					return faults.Errorf("SendStandbyStatusUpdate failed: %w", err)
-				}
-				nextStandbyMessageDeadline = time.Now().Add(standbyMessageTimeout)
-			}
-
-			ctx2, cancel := context.WithDeadline(ctx, nextStandbyMessageDeadline)
-			msg, err := conn.ReceiveMessage(ctx2)
-			cancel()
+	for {
+		if time.Now().After(nextStandbyMessageDeadline) {
+			err = pglogrepl.SendStandbyStatusUpdate(ctx, conn, pglogrepl.StandbyStatusUpdate{WALWritePosition: *clientXLogPos})
 			if err != nil {
-				if errors.Is(err, context.Canceled) {
-					return backoff.Permanent(err)
-				}
-				if pgconn.Timeout(err) {
-					continue
-				}
-				return faults.Errorf("ReceiveMessage failed: %w", err)
+				return faults.Errorf("SendStandbyStatusUpdate failed: %w", err)
 			}
-
-			switch msg := msg.(type) {
-			case *pgproto3.CopyData:
-				switch msg.Data[0] {
-				case pglogrepl.PrimaryKeepaliveMessageByteID:
-					pkm, err := pglogrepl.ParsePrimaryKeepaliveMessage(msg.Data[1:])
-					if err != nil {
-						return faults.Errorf("ParsePrimaryKeepaliveMessage failed: %w", backoff.Permanent(err))
-					}
-
-					if pkm.ReplyRequested {
-						nextStandbyMessageDeadline = time.Time{}
-					}
-
-				case pglogrepl.XLogDataByteID:
-					xld, err := pglogrepl.ParseXLogData(msg.Data[1:])
-					if err != nil {
-						return faults.Errorf("ParseXLogData failed: %w", backoff.Permanent(err))
-					}
-
-					event, is, err := f.parse(xld.WALData, relationsV2, typeMap, inStream, xld.WALStart < lastResumeToken)
-					if err != nil {
-						return faults.Wrap(backoff.Permanent(err))
-					}
-					inStream = is
-
-					clientXLogPos = xld.WALStart + pglogrepl.LSN(len(xld.WALData))
-
-					if event == nil {
-						continue
-					}
-					err = f.sinker.Sink(context.Background(), event, sink.Meta{ResumeToken: []byte(clientXLogPos.String())})
-					if err != nil {
-						return faults.Wrap(backoff.Permanent(err))
-					}
-				}
-			default:
-				log.Printf("Received unexpected message: %#v\n", msg)
-			}
-
-			b.Reset()
+			nextStandbyMessageDeadline = time.Now().Add(standbyMessageTimeout)
 		}
-	}, b)
+
+		ctx2, cancel := context.WithDeadline(ctx, nextStandbyMessageDeadline)
+		msg, err := conn.ReceiveMessage(ctx2)
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return backoff.Permanent(ctx.Err())
+			}
+			if pgconn.Timeout(err) {
+				continue
+			}
+			return faults.Errorf("ReceiveMessage failed: %w", err)
+		}
+
+		switch msg := msg.(type) {
+		case *pgproto3.ErrorResponse:
+			return faults.Errorf("replication failed: %s (%s)", msg.Message, msg.Code)
+		case *pgproto3.CopyData:
+			switch msg.Data[0] {
+			case pglogrepl.PrimaryKeepaliveMessageByteID:
+				pkm, err := pglogrepl.ParsePrimaryKeepaliveMessage(msg.Data[1:])
+				if err != nil {
+					return faults.Errorf("ParsePrimaryKeepaliveMessage failed: %w", backoff.Permanent(err))
+				}
+
+				// Outside of a transaction there is nothing pending up to the position of the server,
+				// so we can acknowledge it, letting the server discard its log.
+				if !inTx && pkm.ServerWALEnd > *clientXLogPos {
+					*clientXLogPos = pkm.ServerWALEnd
+				}
+
+				if pkm.ReplyRequested {
+					nextStandbyMessageDeadline = time.Time{}
+				}
+
+			case pglogrepl.XLogDataByteID:
+				xld, err := pglogrepl.ParseXLogData(msg.Data[1:])
+				if err != nil {
+					return faults.Errorf("ParseXLogData failed: %w", backoff.Permanent(err))
+				}
+
+				logicalMsg, err := pglogrepl.ParseV2(xld.WALData, inStream)
+				if err != nil {
+					return faults.Errorf("error parsing %s: %w", string(xld.WALData), backoff.Permanent(err))
+				}
+
+				switch v := logicalMsg.(type) {
+				case *pglogrepl.RelationMessageV2:
+					relations[v.RelationID] = v
+				case *pglogrepl.BeginMessage:
+					inTx = true
+					events = nil
+				case *pglogrepl.InsertMessageV2:
+					event, err := f.toEvent(v, relations, typeMap)
+					if err != nil {
+						return faults.Wrap(backoff.Permanent(err))
+					}
+					// check if the event is to be forwarded to the sinker
+					if f.accepts(event) {
+						events = append(events, event)
+					}
+				case *pglogrepl.CommitMessage:
+					for k, event := range events {
+						// only the last event of the transaction moves the resume position
+						token := *clientXLogPos
+						if k == len(events)-1 {
+							token = v.TransactionEndLSN
+						}
+						err = f.sinker.Sink(context.Background(), event, sink.Meta{ResumeToken: []byte(token.String())})
+						if err != nil {
+							return faults.Wrap(backoff.Permanent(err))
+						}
+					}
+					*clientXLogPos = v.TransactionEndLSN
+					events = nil
+					inTx = false
+				case *pglogrepl.StreamStartMessageV2:
+					inStream = true
+				case *pglogrepl.StreamStopMessageV2:
+					inStream = false
+				}
+			}
+		default:
+			log.Printf("Received unexpected message: %#v\n", msg)
+		}
+
+		b.Reset()
+	}
 }
 
-func (f Feed[K, PK]) parse(walData []byte, relations map[uint32]*pglogrepl.RelationMessageV2, typeMap *pgtype.Map, inStream, skip bool) (*eventsourcing.Event[K], bool, error) {
-	logicalMsg, err := pglogrepl.ParseV2(walData, inStream)
-	if err != nil {
-		return nil, false, faults.Errorf("error parsing %s: %w", string(walData), err)
+// toEvent converts an inserted row of the events table into an event.
+func (f *Feed[K, PK]) toEvent(v *pglogrepl.InsertMessageV2, relations map[uint32]*pglogrepl.RelationMessageV2, typeMap *pgtype.Map) (*eventsourcing.Event[K], error) {
+	rel, ok := relations[v.RelationID]
+	if !ok {
+		return nil, faults.Errorf("unknown relation ID %d", v.RelationID)
 	}
-
-	switch v := logicalMsg.(type) {
-	case *pglogrepl.RelationMessageV2:
-		relations[v.RelationID] = v
-	case *pglogrepl.InsertMessageV2:
-		if skip {
-			return nil, inStream, nil
-		}
-		rel, ok := relations[v.RelationID]
-		if !ok {
-			return nil, false, faults.Errorf("unknown relation ID %d", v.RelationID)
-		}
-		values := map[string]any{}
-		for idx, col := range v.Tuple.Columns {
-			colName := rel.Columns[idx].Name
-			switch col.DataType {
-			case 'n': // null
-				values[colName] = nil
-			case 'u': // unchanged toast
-				// This TOAST value was not changed. TOAST values are not stored in the tuple, and logical replication doesn't want to spend a disk read to fetch its value for you.
-			case 't': // text
-				val, err := decodeTextColumnData(typeMap, col.Data, rel.Columns[idx].DataType)
-				if err != nil {
-					return nil, false, faults.Errorf("error decoding column data: %w", err)
-				}
-				values[colName] = val
+	values := map[string]any{}
+	for idx, col := range v.Tuple.Columns {
+		colName := rel.Columns[idx].Name
+		switch col.DataType {
+		case 'n': // null
+			values[colName] = nil
+		case 'u': // unchanged toast
+			// This TOAST value was not changed. TOAST values are not stored in the tuple, and logical replication doesn't want to spend a disk read to fetch its value for you.
+		case 't': // text
+			val, err := decodeTextColumnData(typeMap, col.Data, rel.Columns[idx].DataType)
+			if err != nil {
+				return nil, faults.Errorf("error decoding column data: %w", err)
 			}
+			values[colName] = val
 		}
-
-		var aggregateIDHash int32
-		err = extract(values, map[string]any{
-			"aggregate_id_hash": &aggregateIDHash,
-		})
-		if err != nil {
-			return nil, false, faults.Wrap(err)
-		}
-
-		var id string
-		var aggregateID string
-		var aggregateVersion int32
-		var aggregateKind string
-		var kind string
-		body := []byte{}
-		var createdAt time.Time
-		var migrated bool
-		err = extract(values, map[string]any{
-			"id":                &id,
-			"aggregate_id":      &aggregateID,
-			"aggregate_version": &aggregateVersion,
-			"aggregate_kind":    &aggregateKind,
-			"kind":              &kind,
-			"body":              &body,
-			"created_at":        &createdAt,
-			"migrated":          &migrated,
-		})
-		if err != nil {
-			return nil, false, faults.Wrap(err)
-		}
-		disc, err := extractDiscriminator(values)
-		if err != nil {
-			return nil, false, faults.Wrap(err)
-		}
-
-		eid, err := eventid.Parse(id)
-		if err != nil {
-			return nil, false, faults.Wrap(err)
-		}
-		aggID := PK(new(K))
-		err = aggID.UnmarshalText([]byte(aggregateID))
-		if err != nil {
-			return nil, false, faults.Errorf("unmarshaling id '%s': %w", aggregateID, err)
-		}
-		e := &eventsourcing.Event[K]{
-			ID:               eid,
-			AggregateID:      *aggID,
-			AggregateIDHash:  uint32(aggregateIDHash),
-			AggregateVersion: uint32(aggregateVersion),
-			AggregateKind:    eventsourcing.Kind(aggregateKind),
-			Kind:             eventsourcing.Kind(kind),
-			Body:             body,
-			Discriminator:    disc,
-			CreatedAt:        createdAt,
-			Migrated:         migrated,
-		}
-
-		// check if the event is to be forwarded to the sinker
-		if !f.accepts(e) {
-			return nil, inStream, nil
-		}
-
-		return e, inStream, nil
-	case *pglogrepl.StreamStartMessageV2:
-		inStream = true
-	case *pglogrepl.StreamStopMessageV2:
-		inStream = false
 	}
-	return nil, inStream, nil
+
+	var id string
+	var aggregateID string
+	var aggregateIDHash int32
+	var aggregateVersion int32
+	var aggregateKind string
+	var kind string
+	body := []byte{}
+	var createdAt time.Time
+	var migrated bool
+	err := extract(values, map[string]any{
+		"id":                &id,
+		"aggregate_id":      &aggregateID,
+		"aggregate_id_hash": &aggregateIDHash,
+		"aggregate_version": &aggregateVersion,
+		"aggregate_kind":    &aggregateKind,
+		"kind":              &kind,
+		"body":              &body,
+		"created_at":        &createdAt,
+		"migrated":          &migrated,
+	})
+	if err != nil {
+		return nil, faults.Wrap(err)
+	}
+	disc, err := extractDiscriminator(values)
+	if err != nil {
+		return nil, faults.Wrap(err)
+	}
+
+	eid, err := eventid.Parse(id)
+	if err != nil {
+		return nil, faults.Wrap(err)
+	}
+	aggID := PK(new(K))
+	err = aggID.UnmarshalText([]byte(aggregateID))
+	if err != nil {
+		return nil, faults.Errorf("unmarshaling id '%s': %w", aggregateID, err)
+	}
+
+	return &eventsourcing.Event[K]{
+		ID:               eid,
+		AggregateID:      *aggID,
+		AggregateIDHash:  uint32(aggregateIDHash),
+		AggregateVersion: uint32(aggregateVersion),
+		AggregateKind:    eventsourcing.Kind(aggregateKind),
+		Kind:             eventsourcing.Kind(kind),
+		Body:             body,
+		Discriminator:    disc,
+		CreatedAt:        createdAt,
+		Migrated:         migrated,
+	}, nil
 }
 
 func decodeTextColumnData(mi *pgtype.Map, data []byte, dataType uint32) (any, error) {
@@ -388,11 +409,8 @@ func (f *Feed[K, PK]) accepts(event *eventsourcing.Event[K]) bool {
 		return true
 	}
 
-	if f.filter.Splits > 1 && len(f.filter.SplitIDs) != int(f.filter.Splits) {
-		p := util.CalcPartition(event.AggregateIDHash, f.filter.Splits)
-		if !slices.Contains(f.filter.SplitIDs, p) {
-			return false
-		}
+	if !f.filter.AcceptsSplit(event.AggregateIDHash) {
+		return false
 	}
 
 	if len(f.filter.AggregateKinds) > 0 && !slices.Contains(f.filter.AggregateKinds, event.AggregateKind) {

@@ -70,7 +70,7 @@ func (r *EsRepository[K, PK]) migrateProjection(
 	getByID getByIDFunc[K],
 ) error {
 	// check
-	ok, err := r.shouldMigrate(ctx)
+	ok, err := r.shouldMigrate(ctx, migrater.Name())
 	if err != nil {
 		return err
 	}
@@ -83,6 +83,9 @@ func (r *EsRepository[K, PK]) migrateProjection(
 		if errors.Is(err, dist.ErrLockAlreadyAcquired) {
 			er := locker.WaitForUnlock(ctx)
 			if er != nil {
+				if ctx.Err() != nil {
+					return faults.Wrap(ctx.Err())
+				}
 				logger.Error("waiting for unlock", log.Err(er))
 			}
 			continue
@@ -94,7 +97,7 @@ func (r *EsRepository[K, PK]) migrateProjection(
 		break
 	}
 	// recheck
-	ok, err = r.shouldMigrate(ctx)
+	ok, err = r.shouldMigrate(ctx, migrater.Name())
 	if err != nil {
 		return err
 	}
@@ -111,7 +114,9 @@ func (r *EsRepository[K, PK]) migrateProjection(
 					return r.processAggregate(ctx, migrater, aggregateID, getByID)
 				},
 				retry.Attempts(retries),
-				retry.RetryIf(isDup),
+				retry.RetryIf(func(err error) bool {
+					return errors.Is(err, eventsourcing.ErrConcurrentModification)
+				}),
 			)
 		})
 		if err != nil {
@@ -157,15 +162,15 @@ func (r *EsRepository[K, PK]) createMigrationTable(ctx context.Context) error {
 	return nil
 }
 
-func (r *EsRepository[K, PK]) shouldMigrate(ctx context.Context) (bool, error) {
-	var value int
-	if err := r.Session(ctx).GetContext(ctx, &value, "SELECT 1 FROM projection_migration WHERE name=$1"); err != nil {
-		if err != sql.ErrNoRows {
-			return false, faults.Errorf("unable to get the projection status: %w", err)
-		}
+// shouldMigrate returns true if the projection migration was not yet marked as done.
+func (r *EsRepository[K, PK]) shouldMigrate(ctx context.Context, name string) (bool, error) {
+	var count int
+	err := r.Session(ctx).GetContext(ctx, &count, "SELECT count(*) FROM projection_migration WHERE name=$1", name)
+	if err != nil {
+		return false, faults.Errorf("unable to get the projection status: %w", err)
 	}
 
-	return value == 1, nil
+	return count == 0, nil
 }
 
 func (r *EsRepository[K, PK]) doneMigration(ctx context.Context, name string) error {
@@ -188,13 +193,13 @@ func (r *EsRepository[K, PK]) distinctAggregates(
 	for {
 		args := []any{aggregateKind}
 		var query strings.Builder
-		// get the id of the aggregate
-		query.WriteString("SELECT distinct aggregate_id FROM events WHERE aggregate_kind = $1")
+		// get the id of the aggregate, paginating by aggregate ID
+		query.WriteString("SELECT DISTINCT aggregate_id FROM " + r.EventsTable() + " WHERE aggregate_kind = $1 AND migration = 0")
 		if aggregateID != "" {
 			args = append(args, aggregateID)
-			query.WriteString("aggregate_id > $" + strconv.Itoa(len(args)))
+			query.WriteString(" AND aggregate_id > $" + strconv.Itoa(len(args)))
 		}
-		query.WriteString(" ORDER BY id ASC LIMIT " + strconv.Itoa(distinctLimit))
+		query.WriteString(" ORDER BY aggregate_id ASC LIMIT " + strconv.Itoa(distinctLimit))
 
 		aggIDs := []string{}
 		err := r.Session(ctx).SelectContext(ctx, &aggIDs, query.String(), args...)
@@ -224,7 +229,7 @@ func (r *EsRepository[K, PK]) addNoOp(ctx context.Context, am store.AggregateMet
 	aggID := am.ID.String()
 	id := eventid.NewAfterTime(am.UpdatedAt)
 	tx := store.TxFromContext(ctx)
-	err := r.saveEvent(ctx, tx, &Event{
+	err := r.InsertEvent(ctx, tx, &Event{
 		ID:               id,
 		AggregateID:      aggID,
 		AggregateIDHash:  util.HashToInt(aggID),

@@ -198,6 +198,9 @@ func (s *Subscriber[K]) stopConsumer() {
 }
 
 func sequence(m *nats.Msg) uint64 {
-	md, _ := m.Metadata()
+	md, err := m.Metadata()
+	if err != nil || md == nil {
+		return 0
+	}
 	return md.Sequence.Stream
 }

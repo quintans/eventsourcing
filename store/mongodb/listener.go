@@ -91,10 +91,16 @@ func (f *Feed[K, PK]) Run(ctx context.Context) error {
 	match := bson.D{
 		{Key: "operationType", Value: "insert"},
 	}
-	var splits uint32
-	splitIDs := []uint32{}
-	if f.filter != nil && int(splits) != len(splitIDs) {
-		match = append(match, f.feedPartitionFilter(splits, splitIDs))
+	if f.filter != nil {
+		if f.filter.Splits > 1 && len(f.filter.SplitIDs) != int(f.filter.Splits) {
+			match = append(match, splitFilter("fullDocument.aggregate_id_hash", f.filter.Splits, f.filter.SplitRemainders()))
+		}
+		if len(f.filter.AggregateKinds) > 0 {
+			match = append(match, bson.E{Key: "fullDocument.aggregate_kind", Value: bson.D{{Key: "$in", Value: f.filter.AggregateKinds}}})
+		}
+		for _, kv := range f.filter.Discriminator {
+			match = append(match, bson.E{Key: "fullDocument.discriminator." + kv.Key, Value: bson.D{{Key: "$in", Value: kv.Values}}})
+		}
 	}
 
 	matchPipeline := bson.D{{Key: "$match", Value: match}}
@@ -104,8 +110,7 @@ func (f *Feed[K, PK]) Run(ctx context.Context) error {
 	var eventsStream *mongo.ChangeStream
 	if len(lastResumeToken) != 0 {
 		f.logger.Info("Starting feeding",
-			"splits", splits,
-			"splitIDs", splitIDs,
+			"filter", f.filter,
 			"lastResumeToken", hex.EncodeToString(lastResumeToken),
 		)
 		eventsStream, err = eventsCollection.Watch(ctx, pipeline, options.ChangeStream().SetResumeAfter(bson.Raw(lastResumeToken)))
@@ -114,8 +119,7 @@ func (f *Feed[K, PK]) Run(ctx context.Context) error {
 		}
 	} else {
 		f.logger.Info("Starting feeding from the beginning",
-			"splits", splits,
-			"splitIDs", splitIDs,
+			"filter", f.filter,
 		)
 		eventsStream, err = eventsCollection.Watch(ctx, pipeline, options.ChangeStream().SetStartAtOperationTime(&primitive.Timestamp{}))
 		if err != nil {
@@ -162,7 +166,9 @@ func (f *Feed[K, PK]) Run(ctx context.Context) error {
 			}
 			err = f.sinker.Sink(ctx, event, sink.Meta{ResumeToken: lastResumeToken})
 			if err != nil {
-				return faults.Errorf("sinking: %w", err)
+				// the stream already moved past this event, so retrying here would skip it.
+				// Failing lets the feed be restarted from the last saved resume token.
+				return faults.Errorf("sinking: %w", backoff.Permanent(err))
 			}
 
 			b.Reset()
@@ -176,25 +182,4 @@ func (f *Feed[K, PK]) Run(ctx context.Context) error {
 		}
 		return err
 	}, b)
-}
-
-func (f *Feed[K, PK]) feedPartitionFilter(partitions uint32, partitionIDs []uint32) bson.E {
-	parts := make([]uint32, len(partitionIDs))
-	for k, v := range partitionIDs {
-		parts[k] = v - 1
-	}
-
-	field := "$fullDocument.aggregate_id_hash"
-	// aggregate: { $expr: {"$eq": [{"$mod" : [$field, m.partitions]}],  m.partitionsLow - 1]} }
-	return bson.E{
-		Key: "$expr",
-		Value: bson.D{
-			{Key: "$in", Value: bson.A{
-				bson.D{
-					{Key: "$mod", Value: bson.A{field, partitions}},
-				},
-				parts,
-			}},
-		},
-	}
 }

@@ -3,6 +3,7 @@ package postgresql
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 
 	"github.com/jmoiron/sqlx"
@@ -49,8 +50,8 @@ func NewKVStore(db *sql.DB, table string) (KVStore, error) {
 func (r KVStore) Get(ctx context.Context, key string) (string, error) {
 	row := kvStoreRow{}
 	if err := r.Session(ctx).GetContext(ctx, &row, fmt.Sprintf("SELECT value FROM %s WHERE key = $1", r.tableName), key); err != nil {
-		if err == sql.ErrNoRows {
-			return "", nil
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", faults.Wrap(store.ErrResumeTokenNotFound)
 		}
 		return "", faults.Errorf("getting value for key '%s': %w", key, err)
 	}
@@ -64,7 +65,7 @@ func (r KVStore) Put(ctx context.Context, key string, value string) error {
 	}
 	return r.WithTx(ctx, func(ctx context.Context, tx store.Session) error {
 		_, err := tx.ExecContext(ctx, fmt.Sprintf("INSERT INTO %s(key, value) VALUES($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", r.tableName), key, value)
-		return faults.Wrapf(err, "setting value '%s' for key '%s': %w", value, key, err)
+		return faults.Wrapf(err, "setting value '%s' for key '%s'", value, key)
 	})
 }
 

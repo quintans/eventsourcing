@@ -1,6 +1,6 @@
 # Event Sourcing
 
-A comprehensive event sourcing library implementation using databases as event stores, with support for CQRS architecture patterns.
+An event sourcing library that uses a database as the event store, with the infrastructure to stream events to a message bus and build projections (CQRS).
 
 ## Introduction
 
@@ -12,16 +12,22 @@ Beyond the event store and streaming capabilities, this project includes complet
 
 > **Note**: Creating projections may take hours or days depending on event history volume. It's recommended to create projections using a blue/green deployment strategy.
 
+## Requirements
+
+- Go 1.27 or later. The library uses generic methods.
+- One of the supported databases. Change streaming needs MongoDB as a replica set, PostgreSQL with `wal_level=logical`, or MySQL/MariaDB with row based binary logs.
+
+```sh
+go get github.com/quintans/eventsourcing
+```
+
 ## Supported Technologies
 
-**Event Stores:**
-* MySQL
-* PostgreSQL
-* MongoDB
-
-**Message Buses:**
-* NATS
-* Kafka
+| Component | Implementations |
+|---|---|
+| Event stores | MySQL, PostgreSQL, MongoDB |
+| Message buses | NATS (JetStream), Kafka |
+| Distributed locks | Redis, Consul |
 
 ## Key Features
 
@@ -37,41 +43,39 @@ Beyond the event store and streaming capabilities, this project includes complet
 * **Message Bus Partitioning**: Load distribution for non-key-partitioned systems
 * **Event Migration & Upcasting**: Schema evolution support
 
-> **Warning**: Code examples below may be outdated
-
-## Testing
-
-Run `go test -tags unit -race ./...` for unit tests. Integration tests require Docker. The MongoDB and Kafka suites also use the `docker compose` CLI with `up --wait` support.
-
 ## Quick Start
 
-This example demonstrates a MySQL event store producing events to Kafka and projecting them.
+This example uses a MySQL event store, forwards its events to Kafka and projects them. The other databases and NATS follow the same shape.
 
-### Codec Registry
+The examples in this document use the `Account` aggregate of the [test](./test/aggregate.go) package and omit error handling. They are compiled with the tests, in [test/readme_examples_test.go](./test/readme_examples_test.go).
 
-The built-in `jsoncodec` uses jsoniter to persist events and snapshots without requiring JSON tags or serialization methods on domain types. It includes private fields such as `balance`, writes `Owner` as `owner`, and skips underscore-prefixed fields such as `_reg`. Keep runtime-only state out of snapshots by following that convention.
+### Aggregate and Codec
+
+An aggregate embeds `eventsourcing.RootAggregate` and registers a handler for each of its events. A change is made by applying an event, which calls the handler and records the event to be saved.
 
 ```go
-func NewJSONCodec() *jsoncodec.Codec[ids.AggID] {
-	c := jsoncodec.New[ids.AggID]()
-	c.RegisterFactory(KindAccount, func(id ids.AggID) eventsourcing.Kinder {
-		return DehydratedAccount(id)
-	})
-	c.RegisterFactory(KindAccountCreated, func(_ ids.AggID) eventsourcing.Kinder {
-		return &AccountCreated{}
-	})
-	c.RegisterFactory(KindMoneyDeposited, func(_ ids.AggID) eventsourcing.Kinder {
-		return &MoneyDeposited{}
-	})
-	c.RegisterFactory(KindMoneyWithdrawn, func(_ ids.AggID) eventsourcing.Kinder {
-		return &MoneyWithdrawn{}
-	})
-	c.RegisterFactory(KindOwnerUpdated, func(_ ids.AggID) eventsourcing.Kinder {
-		return &OwnerUpdated{}
-	})
-	return c
+type Account struct {
+	eventsourcing.RootAggregate[ids.AggID]
+	_reg *eventsourcing.Registry
+
+	status  Status
+	balance int64
+	owner   string
 }
 
+func (a *Account) GetKind() eventsourcing.Kind {
+	return KindAccount
+}
+
+func (a *Account) Deposit(money int64) error {
+	return a._reg.ApplyChange(&MoneyDeposited{Money: money})
+}
+
+func (a *Account) handleMoneyDeposited(event *MoneyDeposited) {
+	a.balance += event.Money
+}
+
+// DehydratedAccount creates an account without state, to be filled from its events or from a snapshot.
 func DehydratedAccount(id ids.AggID) *Account {
 	reg := eventsourcing.NewRegistry()
 	a := &Account{
@@ -86,186 +90,283 @@ func DehydratedAccount(id ids.AggID) *Account {
 }
 ```
 
-### Event Store Producer
+The codec turns events and snapshots into bytes and back. It needs a factory for every kind of aggregate and event.
 
 ```go
-esRepo := mongodb.NewStoreDB(client, cfg.EsName)
-es := eventsourcing.NewEventStore(esRepo, cfg.SnapshotThreshold, entity.Factory{})
+func NewJSONCodec() *jsoncodec.Codec[ids.AggID] {
+	c := jsoncodec.New[ids.AggID]()
+	c.RegisterFactory(KindAccount, func(id ids.AggID) eventsourcing.Kinder {
+		return DehydratedAccount(id)
+	})
+	c.RegisterFactory(KindAccountCreated, func(_ ids.AggID) eventsourcing.Kinder {
+		return &AccountCreated{}
+	})
+	c.RegisterFactory(KindMoneyDeposited, func(_ ids.AggID) eventsourcing.Kinder {
+		return &MoneyDeposited{}
+	})
+	// ... one for each kind of event
+	return c
+}
+```
 
-// Interact normally with the aggregate and save
-id := uuid.New().String()
-acc := test.CreateAccount("Paulo", id, 100)
+The built-in `jsoncodec` persists events and snapshots without requiring JSON tags or serialization methods on domain types. It includes private fields such as `balance`, writes `Owner` as `owner`, and skips underscore-prefixed fields such as `_reg`. Keep runtime-only state out of snapshots by following that convention. These rules are private to the codec and do not change how the rest of the program encodes JSON.
+
+Any other format can be used by implementing `eventsourcing.Codec`.
+
+### Writing and Reading
+
+```go
+repo, _ := mysql.NewStoreWithURL[ids.AggID](
+	dbURL,
+	// without a snapshots table there are no snapshots
+	mysql.WithSnapshotsTable[ids.AggID]("snapshots"),
+)
+// a snapshot is saved when 50 or more events were applied since the last one
+es, _ := eventsourcing.NewEventStore[*test.Account](repo, test.NewJSONCodec(), eventsourcing.EsSnapshotThreshold(50))
+
+// change the aggregate and save its events
+acc, _ := test.NewAccount("Paulo", 100)
 acc.Deposit(10)
 acc.Withdraw(20)
-es.Create(ctx, acc)
+_ = es.Create(ctx, acc)
 
-// Retrieve the aggregate
-a, _ = es.Retrieve(ctx, id)
-acc2 := a.(*Account)
+// load, change and save. It fails with ErrConcurrentModification if the aggregate was changed in the meantime
+_ = es.Update(ctx, acc.GetID(), func(a *test.Account) (*test.Account, error) {
+	a.Deposit(5)
+	return a, nil
+})
+
+// load
+acc2, _ := es.Retrieve(ctx, acc.GetID())
+_ = acc2.Balance() // 95
 ```
 
 ### Event Forwarder
 
+The forwarder listens to the inserts in the event store and publishes them to the message bus.
+
 ```go
-logger := ... // slog
-config := ... // get configuration into your custom structure
+// where the position in the binlog is saved, to resume after a restart
+kvStore, _ := mysql.NewKVStoreWithURL(dbURL, "resumes")
 
-// store
-kvStore := mysql.NewKVStoreWithURL(config.Url, "resumes")
+sinker, _ := skafka.NewSink[ids.AggID](logger, kvStore, "accounts", kafkaURIs, nil)
+defer sinker.Close()
 
-// sink provider
-sinker, _ := kafka.NewSink[ids.AggID](logger, kvStore, "my-topic", 1, config.KafkaUris)
+feed, _ := mysql.NewFeed[ids.AggID](logger, mysql.DBConfig{
+	Host:     "localhost",
+	Port:     3306,
+	Database: "accounts",
+	Username: "user",
+	Password: "password",
+}, sinker)
 
-dbConf := mysql.DBConfig{
-	Host:     config.Host,
-	Port:     config.Port,
-	Database: config.Database,
-	Username: config.Username,
-	Password: config.Password,
-}
-feed, _ := mysql.NewFeed(logger, dbConf, sinker)
-
-// Setting nil for the locker factory means no lock will be used.
-// When we have multiple replicas/processes forwarding events to the message queue,
-// we need to use a distributed lock.
-forwarder := projection.EventForwarderWorker(logger, "forwarder-id", nil, feed.Run)
+// Without a locker factory there is no lock.
+// With several replicas forwarding the same events, use a distributed lock, so that only one of them is active.
+forwarder := worker.EventForwarder(logger, "accounts-forwarder", nil, feed.Run)
 worker.RunSingleBalancer(ctx, logger, forwarder, 5*time.Second)
 ```
 
-### Projection Implementation
+### Projection
+
+A projection handles the events, coming first from the event store during the catchup and then from the message bus.
 
 ```go
-type MyProjectionV1[K eventsourcing.ID] struct {
-	// ApplyOnce records the event ID and updates the read model atomically.
-	ApplyOnce func(context.Context, *sink.Message[K]) error
+// BalanceProjection is a read model with the balance of every account.
+type BalanceProjection struct {
+	// ApplyOnce records the event ID and updates the read model in the same transaction.
+	ApplyOnce func(context.Context, *sink.Message[ids.AggID]) error
 }
 
-func (p *MyProjectionV1[K]) Name() string {
-	return "my-name"
+func (*BalanceProjection) Name() string {
+	return "balances-v1"
 }
 
-func (*MyProjectionV1[K]) CatchUpOptions() projection.CatchUpOptions {
-	return projection.CatchUpOptions{}
+func (*BalanceProjection) CatchUpOptions() projection.CatchUpOptions {
+	return projection.CatchUpOptions{
+		AggregateKinds: []eventsourcing.Kind{test.KindAccount},
+	}
 }
 
-func (p *MyProjectionV1[K]) Handle(ctx context.Context, msg projection.Message[K]) error {
+func (p *BalanceProjection) Handle(ctx context.Context, msg projection.Message[ids.AggID]) error {
+	// msg.Meta.Kind tells if the event comes from the catchup or from the message bus
 	return p.ApplyOnce(ctx, msg.Message)
 }
 ```
 
-### Projection Consumer
-
 ```go
-logger := ... // slog
+// The events are replayed from the event store when the projection is new or was stopped for too long.
+// If the projection is in another service, without access to the database, use the gRPC repository:
+// repo, _ := projection.NewGrpcRepository[ids.AggID](serviceAddr)
+repo, _ := mysql.NewStoreWithURL[ids.AggID](dbURL)
 
-esRepo, _ := mysql.NewStoreWithURL[ids.AggID](dburl) 
-// If the projection is part of another service and we cannot access the database directly
-// we can use the grpc repo
-// esRepo := projection.NewGrpcRepository[ids.AggID](serviceAddr)
+sub, _ := pkafka.NewSubscriberWithBrokers[ids.AggID](ctx, logger, kafkaURIs, "accounts", nil)
+kvStore, _ := mysql.NewKVStoreWithURL(dbURL, "projection_resumes")
+proj := &BalanceProjection{ApplyOnce: func(context.Context, *sink.Message[ids.AggID]) error { return nil }}
 
-sub, _ := kafka.NewSubscriberWithBrokers[ids.AggID](ctx, logger, kafkaUris, "my-topic", nil)
-kvStore, _ := mysql.NewKVStoreWithURL(dbConfig.Url, "resumes")
-proj := &MyProjectionV1[ids.AggID]{ApplyOnce: applyOnce}
-
-// Repository here could be remote, like GrpcRepository
-projector := projection.Project(logger, nil, esRepo, sub, proj, kvStore, 1)
-projector.Start(ctx)
+// the last argument is the number of splits replaying the events in parallel during a catchup
+projector := projection.Project(logger, nil, repo, sub, proj, kvStore, 1)
+_, _ = projector.Start(ctx)
 ```
 
-### Writing to Aggregates
+A projection can receive the same event more than once. See [Idempotency](#idempotency).
+
+## Guides
+
+### Snapshots
+
+Snapshots use the memento pattern to capture the state of an aggregate, so that loading it does not replay all of its events.
+
+They are enabled by giving the repository a snapshots table (`WithSnapshotsTable`, `WithSnapshotsCollection` in MongoDB) and the event store a threshold (`eventsourcing.EsSnapshotThreshold`). A snapshot is saved when the events applied since the last one reach the threshold.
+
+Snapshots improve the retrieval of aggregates but don't affect consistency. A failed snapshot save is acceptable, since the aggregate is still loaded from its events.
+
+### Discriminators
+
+Discriminators are labels saved with every event, such as a tenant or a region, used to select events.
 
 ```go
-// codec registry
-reg := NewJSONCodec()
-store, _ := mysql.NewStoreWithURL[ids.AggID](url)
-es := eventsourcing.NewEventStore[*account.Account, ids.AggID](store, reg, nil)
+repo, _ := mysql.NewStoreWithURL[ids.AggID](
+	dbURL,
+	// A key needs a column, created here as 'disc_tenant'. Keys that are not declared are ignored.
+	mysql.WithDiscriminatorKeys[ids.AggID]("tenant"),
+)
+es, _ := eventsourcing.NewEventStore[*test.Account](repo, test.NewJSONCodec())
 
-acc, _ := account.New("Paulo", 100)
+// The events are saved with the discriminator in the context, and only the ones matching it are loaded.
+ctx := eventsourcing.SetCtxDiscriminator(ctx, eventsourcing.Discriminator{"tenant": "acme"})
+acc, _ := test.NewAccount("Paulo", 100)
+_ = es.Create(ctx, acc)
 
-acc.Deposit(10)
-acc.Deposit(20)
-
-es.Create(ctx, acc)
+// feeds, pollers and projections can select events by discriminator
+filter := store.Filter{}
+filter.Discriminator.Add("tenant", "acme", "globex")
+_ = mysql.WithFilter[ids.AggID](&filter)
+_ = poller.WithDiscriminatorKV[ids.AggID]("tenant", "acme", "globex")
+_ = projection.CatchUpOptions{Discriminator: filter.Discriminator}
 ```
 
-## Architecture Overview
+A discriminator can also be set for all the events of a repository, with `WithDiscriminator`, or computed for each call, with `WithDiscriminatorHook`.
 
-### Components
+### Outbox and Polling
 
-The library consists of the following main components:
+When change streaming is not available, the events can be added to an outbox table in the transaction that saves them, and a poller forwards them.
 
-- **Event Store**: Database utility for reading/writing events
-- **Database Change Listeners**: Propagate database changes to message streams
-- **Outbox Pattern**: Reliable message delivery
-- **Message Stream Listeners**: Build projections from event streams
+```go
+db, _ := sql.Open("mysql", dbURL)
 
-> **Projections**: Can be rebuilt from the beginning of time
+repo, _ := mysql.NewStore[ids.AggID](
+	db,
+	// adds every saved event to the outbox, in the transaction that saves it
+	mysql.WithTxHandler(mysql.OutboxInsertHandler[ids.AggID]("outbox")),
+)
+outbox, _ := mysql.NewOutboxStore(db, "outbox", repo)
 
-### Eventually Consistent Projections
+// the poller does not use resume tokens. An event leaves the outbox once it is forwarded
+kvStore, _ := mysql.NewKVStore(db, "resumes")
+sinker, _ := skafka.NewSink[ids.AggID](logger, kvStore, "accounts", kafkaURIs, nil)
+defer sinker.Close()
 
-A service **writes** to a **database** (the event store), a **forwarder** component listens to database inserts (change stream) and forwards them to an **event bus**. A **projection** service then listens to the event bus and creates the necessary read models.
+// Several pollers can share an outbox. Each one takes only the events selected by its options.
+p := poller.New(logger, outbox,
+	poller.WithAggregateKinds[ids.AggID](test.KindAccount),
+	poller.WithPollInterval[ids.AggID](200*time.Millisecond),
+)
+forwarder := worker.EventForwarder(logger, "accounts-poller", nil, func(ctx context.Context) error {
+	return p.Feed(ctx, sinker)
+})
+worker.RunSingleBalancer(ctx, logger, forwarder, 5*time.Second)
+```
 
-![Design](eventstore-design.png)
+### Splits
 
-> We can still use consistent projections to build the current state of an aggregate.
-> 
-> To use CQRS, it's not mandatory to have separate databases or plug change streams into the database.
-> We can write the read model to the same database in the same transaction as the write model (dual write).
+A split is a slice of the events, by the hash of the aggregate ID. Splits are used to forward or replay events in parallel while keeping the order of the events of each aggregate.
 
-## Implementation Guide
+`store.Filter` selects them with `Splits`, the number of slices, and `SplitIDs`, the slices to take. **Split IDs are 1-based**, from 1 to `Splits`, for stores, feeds and pollers alike. They are the partitions returned by `util.CalcPartition`.
 
-This section assumes familiarity with event sourcing and CQRS concepts.
+### Forgetting Personal Data
 
-### Aggregates
+GDPR requires the complete removal of personally identifiable information. This means that event store data must change, which is an exception to the append-only rule.
 
-Aggregates must "extend" `eventsourcing.RootAggregate` (which implements the `eventsourcing.Aggregater` interface) and implement the `eventsourcing.Kinder` interface. Any change to the aggregate is recorded as a series of events.
+`Forget` rewrites the events of a kind, and the snapshots, of an aggregate.
 
-Example: [test/aggregate.go#L103](./test/aggregate.go#L103)
+```go
+repo, _ := mysql.NewStoreWithURL[ids.AggID](dbURL, mysql.WithSnapshotsTable[ids.AggID]("snapshots"))
+es, _ := eventsourcing.NewEventStore[*test.Account](repo, test.NewJSONCodec())
 
-### Factory
+var id ids.AggID
 
-Since we deserialize events, we need a factory to instantiate aggregates and events. This factory can be reused on the read side to instantiate events.
+// Rewrites the events of the given kind, and the snapshots, of an aggregate.
+// The function receives each one and returns it without the personal data.
+_ = es.Forget(ctx,
+	eventsourcing.ForgetRequest[ids.AggID]{AggregateID: id, EventKind: test.KindOwnerUpdated},
+	func(k eventsourcing.Kinder) (eventsourcing.Kinder, error) {
+		switch t := k.(type) {
+		case *test.OwnerUpdated:
+			t.Owner = ""
+		case *test.Account:
+			t.Forget()
+		}
+		return k, nil
+	},
+)
+```
 
-Example: [test/aggregate.go#L60](./test/aggregate.go#L60)
+Events already published to a message bus are not changed. A bus with a retention window within the time allowed to answer a request avoids the issue.
 
-### Codec
+### Event Migration
 
-To encode and decode events to/from binary data, provide an `eventsourcing.Codec`. This can be as simple as a wrapper around `json.Marshaller/json.Unmarshaller` or a more complex implementation involving a schema registry.
+As an application evolves, its events change. There are two ways of dealing with the events already stored.
 
-### Upcaster
+**Upcasting** converts an event to its current version when it is read, leaving the stored event untouched. Register an upcaster for the old kind with the `RegisterUpcaster` method of the codec. Upcasters are chained until a kind without an upcaster is reached. Example: [test/aggregatev2.go](./test/aggregatev2.go).
 
-As applications evolve, domain events may change, making previously serialized events incompatible with current event schemas. When rehydrating events, transform them to higher versions using the `eventsourcing.Upcaster` interface.
+**Migration** rewrites the stream, following the [copy-and-replace](https://leanpub.com/esversioning/read#leanpub-auto-copy-and-replace) pattern. For every aggregate with events of the given kinds, the handler receives all of its events and returns the ones that replace them. In one transaction, the old events are marked with the revision of the migration, becoming invisible, and the new ones are appended, flagged as migrated and saved under the target aggregate kind.
 
-> Alternative: Use [event migration](./eventstore.go#L105)
+```go
+repo, _ := mysql.NewStoreWithURL[ids.AggID](dbURL, mysql.WithSnapshotsTable[ids.AggID]("snapshots"))
+// the codec knows the old and the new kinds
+codec := test.NewJSONCodecWithUpcaster()
+es, _ := eventsourcing.NewEventStore[*test.AccountV2](repo, codec)
 
-### Events
+_ = es.MigrateInPlaceCopyReplace(ctx,
+	1,  // revision of this migration. The replaced events are marked with it
+	50, // snapshot threshold. With 0 no snapshot is created
+	// Receives all the events of an aggregate and returns the ones that replace them.
+	// It must not return events of the kinds being migrated.
+	func(events []*eventsourcing.Event[ids.AggID]) ([]*eventsourcing.EventMigration, error) {
+		var migration []*eventsourcing.EventMigration
+		for _, e := range events {
+			m := eventsourcing.DefaultEventMigration(e)
+			var err error
+			switch e.Kind {
+			case test.KindAccountCreated:
+				m, err = test.MigrateAccountCreated(e, codec)
+			case test.KindOwnerUpdated:
+				m, err = test.MigrateOwnerUpdated(e, codec)
+			}
+			if err != nil {
+				return nil, err
+			}
+			migration = append(migration, m)
+		}
+		return migration, nil
+	},
+	test.KindAccountV2, // the kind of the aggregate after the migration
+	test.KindAccount,   // the kind of the aggregates to migrate
+	[]eventsourcing.Kind{test.KindAccountCreated, test.KindOwnerUpdated}, // only the aggregates with these events
+)
+```
 
-Events must implement the `eventsourcing.Eventer` interface.
+A migration is safe to run while the service is running. If an aggregate changes during its migration, it is migrated again with its new events.
 
-Example: [test/aggregate.go#L31](./test/aggregate.go#L31)
+### Consistent Projections
 
-### Event Store
+A consistent projection is written in the transaction that saves the events, therefore in the event store database. Use a transaction handler (`WithTxHandler`), which receives every saved event with the transaction in its context.
 
-Event data can be stored in any database. Current implementations:
-* PostgreSQL
-* MySQL
-* MongoDB
+This is the easiest to implement and the projection is immediately available, but it has an impact on the performance of the writes.
 
-### Projections
+#### Migrating a consistent projection
 
-Two types of projections are implemented.
-Consistent Projections and Eventually Consistent Projections
-
-#### Consistent Projections
-
-Consistent projections are created in the same transaction when saving the events in the event store,
-therefore they are created in the same event store database.
-
-This is the easiest to implement and the projection data is immediately available but as an impact in performance since new write needs to be done.
-
-##### Migration
-
-**Not yet implemented**
+`MigrateConsistentProjection` rebuilds a consistent projection into a new table. It is only available for PostgreSQL and it is not covered by tests.
 
 Consider that we want to migrate a projection for a table called `users` that stores all users in the system.
 
@@ -281,24 +382,68 @@ Here are the steps to migrate:
 
 5) once this is done, we can remove any logic that updated or used `users` and drop it from the database.
 
-#### Eventually Consistent Projections
+### Remote Event Store
 
-Eventually consistent projections makes use of an additional piece of software, and event bus, responsible to propagate the events to another part of the system.
+A projection in another service, without access to the database of the event store, can replay events through gRPC.
 
-##### Forwarder
+```go
+// in the service that owns the event store
+go projection.StartGrpcServer(ctx, ":3000", repo)
+
+// in the service with the projection
+remote, _ := projection.NewGrpcRepository[ids.AggID]("accounts:3000")
+defer remote.Close()
+projector := projection.Project(logger, nil, remote, sub, proj, kvStore, 1)
+```
+
+The connection is not encrypted unless transport credentials are given with `projection.WithGrpcDialOptions` and to the server.
+
+To regenerate the gRPC code:
+
+```sh
+./codegen.sh ./api/proto/*.proto
+```
+
+## Architecture
+
+### Components
+
+- **Event Store**: Database utility for reading/writing events
+- **Database Change Listeners (feeds)**: Propagate database changes to message streams
+- **Outbox and Poller**: Reliable message delivery without change streaming
+- **Sinks**: Publish events to a message bus
+- **Subscribers and Projections**: Build read models from event streams
+- **Workers, Balancers and Locks**: Run forwarders and projections once across the instances of a service
+
+### Eventually Consistent Projections
+
+A service **writes** to a **database** (the event store), a **forwarder** component listens to database inserts (change stream) and forwards them to an **event bus**. A **projection** service then listens to the event bus and creates the necessary read models.
+
+![Design](eventstore-design.png)
+
+![CQRS](cqrs-es.png)
+
+> The forwarder could be a separate service, but accessing another service's database is generally discouraged.
+>
+> To use CQRS, it's not mandatory to have separate databases or plug change streams into the database.
+> We can write the read model to the same database in the same transaction as the write model. See [Consistent Projections](#consistent-projections).
+
+#### Forwarder
 
 After storing the events in a database we need to publish them into an event bus.
 
 In a distributed system where we can have multiple instance replicas of a service, we need to avoid duplication of events being forwarded to the message bus, for performance reasons.
 To avoid duplication and **keep the order of events** we can have only one active instance of the forwarding process/service using a distributed lock to elect the leader.
 
-##### Rebuilding a projection
+A feed saves its position in the change stream after each event it forwards, and resumes from it after a restart. If the connection to the database is lost, it reconnects and resumes. Delivery is at least once: after a failure, the events of the last transaction can be forwarded again.
 
-If a a projection needs to be rebuild, due to a breaking change, the best strategy is to create a **new** projection, replay all events, and switch to it when the catchup is done. This way will never have a down time for a projection.
+#### Rebuilding a projection
+
+If a projection needs to be rebuilt, due to a breaking change, the best strategy is to create a **new** projection, replay all events, and switch to it when the catchup is done. This way there is never downtime for a projection.
 
 > Depending on the number of events to be processed, this can take hours or even days. This can be mitigated by using a large batch size and discriminators when defining a projection.
 
-The process for creating a new projection at boot time, is described as follow:
+The process for creating a new projection at boot time is as follows:
 
 Boot Partitioned Projection
 - Wait for lock release (if any)
@@ -307,25 +452,21 @@ Boot Partitioned Projection
 
 The projector periodically saves a resume token for each catchup split in the supplied key-value store. After an interruption, replay starts at the earliest saved position across all splits. A split without a token requires replay from the beginning. Once all splits are marked done, the projector can resume live consumption directly while the saved position is within the catchup window.
 
-##### Idempotency
+#### Idempotency
 
 A projection can receive the same event more than once. A crash can happen after the read model is updated but before the resume token is saved. Catchup and live delivery also overlap, and the broker can redeliver messages.
 
 For a non-idempotent update such as incrementing a balance, implement `applyOnce` in a database transaction. Insert the projection name and event ID into a table with a unique constraint on that pair. Apply the update only if the insert succeeds, treating a duplicate key as an already processed event. Commit both writes together. Use the same logic during catchup and live delivery.
 
-### Event Migration
+#### Replay
 
-TODO: Implementation following the copy-and-replace pattern.
+**Replay Process:**
+1. Consume events from the event store until X ago (`CatchUpOptions.StartOffset`, default: 1 minute)
+2. Save the last consumed event ID as it goes
+3. Start consuming the event bus from 2×X ago
+4. On restart, resume from the last saved position. If it is older than the catchup window (`CatchUpOptions.CatchUpWindow`, default: 3 days), replay from the event store again
 
-Reference: https://leanpub.com/esversioning/read#leanpub-auto-copy-and-replace
-
-## gRPC Code Generation
-
-```sh
-./codegen.sh ./api/proto/*.proto
-```
-
----
+The overlap between the two sources is the reason a projection must be idempotent.
 
 ## Design Rationale
 
@@ -402,6 +543,8 @@ Polling works with any database supporting transactions. Use when databases lack
 3. Poller queries outbox for new events
 4. Publish events to message bus and delete from outbox
 
+Several pollers can share one outbox. Each one takes only the events selected by its options (`poller.WithAggregateKinds`, `poller.WithDiscriminatorKV`, `poller.WithSplits`) and leaves the others for the poller they belong to. Split IDs are 1-based, as in every other filter.
+
 **Advantages:**
 - Easy to implement
 - Works with all databases
@@ -409,49 +552,6 @@ Polling works with any database supporting transactions. Use when databases lack
 **Disadvantages:**
 - Network overhead with infrequent updates
 - Polling inefficiency
-
-### Snapshots
-
-Snapshots use the memento pattern to capture aggregate state every X events.
-
-Snapshots improve event store performance for aggregate retrieval but don't affect consistency. Failed snapshot saves are acceptable since they can be saved in separate transactions asynchronously.
-
-## Event Sourcing + CQRS Architecture
-
-Event sourcing models application changes as a series of events. Application state at any point can be reconstructed by replaying events from the beginning.
-
-CQRS (Command Query Responsibility Segregation) is commonly used with event sourcing.
-
-### Architecture Overview
-
-![CQRS](cqrs-es.png)
-
-**Flow:**
-1. Write service writes to database (event store)
-2. Forwarder component captures changes and publishes to event bus
-3. Read service listens to event bus and updates views
-
-> The forwarder could be a separate service, but accessing another service's database is generally discouraged.
-
-### Event Replay
-
-When forwarder components restart, they resume from either the event store or event bus, depending on the last consumption point.
-
-**Replay Process:**
-1. Consume messages from event store until X seconds ago (default: 1 minute)
-2. Track last consumed event ID
-3. Set next sequence to consume from 2×X seconds ago
-4. Switch to event bus
-5. Track last consumed sequence number
-6. On restart, resume from last saved position
-
-For breaking projection changes, create a new projection version, let it catch up, then switch to it.
-
-### GDPR Compliance
-
-GDPR requires complete removal of personally identifiable information. Deletion or encryption key removal is insufficient.
-
-This means event store data must change, violating the append-only rule. However, event buses with limited retention windows (30-day GDPR compliance requirement) avoid this issue.
 
 ## Performance Optimization
 
@@ -465,8 +565,9 @@ Read sides may become bottlenecks with increased aggregates and database operati
 
 **Forwarder Side:**
 ```go
-topicNr := hash(event.ID) % 12
-// Publish to topic.1, topic.2, ..., topic.12
+// the events of an aggregate always go to the same partition, keeping their order
+partition := util.CalcPartition(event.AggregateIDHash, 12) // 1 to 12
+// Publish to topic#1, topic#2, ..., topic#12
 ```
 
 **Consumer Side:**
@@ -512,21 +613,38 @@ Distribute events across partitions and balance partitions among forwarder insta
 **Example:** 2 forwarder instances with 12 partitions = 6 partitions per instance.
 
 ```go
+// 12 partitions, forwarded by 2 workers with 6 partitions each
+const partitions = uint32(12)
+slots, _ := worker.ParseSlots([]string{"1-6", "7-12"})
+
 lockPool, _ := consullock.NewPool(consulURL)
-lockFact := func(lockName string) lock.Locker {
-    return lockPool.NewLock(lockName, lockExpiry)
+lockFactory := func(lockName string) dist.Locker {
+	return lockPool.NewLock(lockName, 10*time.Second)
 }
 
-partitionSlots, _ := worker.ParseSlots("1-6,7-12")
-partitions := uint32(12)
-sinker, _ := nats.NewSink(logger, cfg.Topic, partitions, cfg.NatsURL)
-taskerFactory := func(partitionLow, partitionHi uint32) worker.Tasker {
-	return mongodb.NewFeed(logger, connStr, eventstoreName, sinker, 
-		mongodb.WithPartitions(partitions, partitionLow, partitionHi))
+kvStore, _ := mongodb.NewKVStoreWithURI(mongoURL, "accounts", "resumes")
+sinker, _ := snats.NewSink[ids.AggID](kvStore, logger, "accounts", partitions, natsURL)
+defer sinker.Close()
+
+// one task for each slot, forwarding only the events of its partitions
+taskFactory := func(partitionLow, partitionHi uint32) worker.Task {
+	filter := &store.Filter{Splits: partitions}
+	for p := partitionLow; p <= partitionHi; p++ {
+		filter.SplitIDs = append(filter.SplitIDs, p)
+	}
+	feed, err := mongodb.NewFeed(logger, mongoURL, "accounts", sinker, mongodb.WithFilter[ids.AggID](filter))
+	if err != nil {
+		return func(context.Context) error { return err }
+	}
+	return feed.Run
 }
 
-workers := projection.EventForwarderWorkers(ctx, logger, "forwarder", 
-	lockFact, taskerFactory, partitionSlots)
+workers := worker.PartitionedEventForwarders(logger, "accounts-forwarder", lockFactory, taskFactory, slots)
+
+// The balancer spreads the workers over the instances of the service that share the ledger.
+ledger, _ := worker.NewConsulLedger(consulURL, "accounts-forwarder", 10*time.Second)
+balancer := worker.NewWorkBalancer(logger, "accounts-forwarder", ledger, workers)
+<-balancer.Start(ctx)
 ```
 
 > Client-side balancing requires distributed locks. Redis and Consul implementations provided.
@@ -552,3 +670,33 @@ Workers are distributed to prevent any instance from locking all workers. If rem
 2. Replica #2 joins: #1 releases 2, #2 locks them  
 3. Replica #3 joins: #1 and #2 each release 1, #3 locks 1
 4. Additional replicas balance remaining workers
+
+## Testing
+
+Unit tests need nothing else. The other suites start their dependencies in Docker. The MongoDB and Kafka suites also use the `docker compose` CLI with `up --wait` support.
+
+| Suite | Command |
+|---|---|
+| Unit | `go test -tags unit -race ./...` |
+| PostgreSQL | `go test -tags pg -race ./...` |
+| MySQL | `go test -tags mysql -race ./...` |
+| MongoDB | `go test -tags mongo -race ./...` |
+| Redis | `go test -tags redis -race ./...` |
+| Consul | `go test -tags consul -race ./...` |
+| Kafka and NATS, end to end | `go test -tags integration -race ./...` |
+
+With [Task](https://taskfile.dev): `task test`, `task test-pg`, `task test-mysql`, `task test-mongo`, `task test-redis`, `task test-consul`, `task test-integration`, or `task test-all`.
+
+## Upgrading
+
+Breaking changes in the latest revision:
+
+- **Split IDs are 1-based everywhere.** Stores used 0-based IDs. Callers of `GetEvents` with `SplitIDs` must add 1.
+- **Migrated events are saved under the target aggregate kind**, not the original one. A migration handler that returns events of the kinds being migrated now gets an error.
+- **A discriminator key must be declared** with `WithDiscriminatorKeys` to be saved or filtered on, including by a poller.
+- **Poller filters are applied.** `poller.Repository.PendingEvents` takes a `store.Filter`. The MongoDB outbox stores the fields it filters on, so drain the outbox before upgrading if pollers use filters.
+- `KVStore.Get` returns `store.ErrResumeTokenNotFound` for a missing key in every database.
+- `projection.NewGrpcRepository` returns `(*GrpcRepository, error)` and has a `Close`.
+- `projection.PartitionedWorkers` lost its unused `splitIds` parameter.
+- The PostgreSQL and MySQL stores share their logic in `store/sqlstore`. Their `Event`, `Snapshot` and `OutboxRepository` types are aliases of the ones in that package.
+- `jsoncodec` no longer changes the global jsoniter configuration.

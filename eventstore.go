@@ -126,8 +126,8 @@ var KindNoOpEvent = Kind("NoOp")
 // making sure that no other event was added while recreating the state of an aggregate
 type NoOpEvent struct{}
 
-func (e NoOpEvent) GetKind() string {
-	return KindNoOpEvent.String()
+func (e NoOpEvent) GetKind() Kind {
+	return KindNoOpEvent
 }
 
 // MigrationHandler receives the list of events for a stream and transforms the list of events.
@@ -165,7 +165,8 @@ func SetCtxDiscriminator(ctx context.Context, disc Discriminator) context.Contex
 }
 
 func MergeCtxDiscriminator(ctx context.Context, disc Discriminator) context.Context {
-	m := DiscriminatorFromCtx(ctx)
+	// clone so that the map held by the parent context is never mutated
+	m := maps.Clone(DiscriminatorFromCtx(ctx))
 
 	for k, v := range disc {
 		m[k] = v
@@ -284,8 +285,11 @@ func (es EventStore[T, K, PK]) retrieve(ctx context.Context, aggregateID K) (T, 
 				return zero, 0, time.Time{}, 0, err
 			}
 		}
-		if err := es.ApplyChangeFromHistory(aggregate, event); err != nil {
-			return zero, 0, time.Time{}, 0, err
+		// marker events carry no state, but they still advance the stream version
+		if event.Kind != KindNoOpEvent {
+			if err := es.ApplyChangeFromHistory(aggregate, event); err != nil {
+				return zero, 0, time.Time{}, 0, err
+			}
 		}
 		aggregateVersion = event.AggregateVersion
 		updatedAt = event.CreatedAt
@@ -316,7 +320,12 @@ func (es EventStore[T, K, PK]) RehydrateAggregate(aggregateKind Kind, id K, body
 		var zero T
 		return zero, faults.Errorf("decoding kind '%s' into %T: %w", aggregateKind, a, err)
 	}
-	return a.(T), nil
+	t, ok := a.(T)
+	if !ok {
+		var zero T
+		return zero, faults.Errorf("kind '%s' decoded into %T, which is not a %T", aggregateKind, a, zero)
+	}
+	return t, nil
 }
 
 func (es EventStore[T, K, PK]) RehydrateEvent(kind Kind, body []byte) (Kinder, error) {

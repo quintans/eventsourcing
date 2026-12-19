@@ -329,7 +329,7 @@ func catching[K eventsourcing.ID](
 		AggregateKinds: options.AggregateKinds,
 		Discriminator:  options.Discriminator,
 		Splits:         partitions,
-		SplitIDs:       []uint32{partition - 1},
+		SplitIDs:       []uint32{partition},
 	})
 
 	var lastTime sync.Map
@@ -365,7 +365,7 @@ func catching[K eventsourcing.ID](
 	var err error
 	_, count, err := player.Replay(ctx, handle, after, until, option)
 	if err != nil {
-		return faults.Errorf("replaying events from '%d' until '%d': %w", after, until, err)
+		return faults.Errorf("replaying events from '%s' until '%s': %w", after, until, err)
 	}
 
 	logger.Info("All events replayed for the catchup.", "count", count)

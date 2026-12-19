@@ -67,13 +67,9 @@ func match[K eventsourcing.ID](filter string) func(*eventsourcing.Event[K]) bool
 
 	idx := strings.Index(filter, "*")
 	if idx > 0 {
-		filter = filter[:idx]
+		prefix := filter[:idx]
 		return func(e *eventsourcing.Event[K]) bool {
-			test := e.Kind.String()
-			if idx < len(test) {
-				return filter == test[:idx]
-			}
-			return false
+			return strings.HasPrefix(e.Kind.String(), prefix)
 		}
 	}
 

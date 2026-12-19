@@ -7,12 +7,12 @@ tasks:
       - go test -tags unit -race -count=1 -v ./...
 
   clean-docker:
-    desc: Clean up docker
+    desc: Remove what the tests left behind in docker. Only touches what testcontainers created.
     cmds:
-      - echo "Cleaning up docker..."
-      - docker images -f "dangling=true" -q | xargs -r docker rmi
-      - docker volume ls -q | xargs -r docker volume rm
-      - docker network prune --force
+      - echo "Cleaning up test containers..."
+      - docker ps -aq --filter "label=org.testcontainers=true" | xargs -r docker rm -fv
+      - docker volume ls -q --filter "label=org.testcontainers=true" | xargs -r docker volume rm
+      - docker network ls -q --filter "label=org.testcontainers=true" | xargs -r docker network rm
 
   test-pg:
     desc: Run postgresql tests
@@ -54,6 +54,7 @@ tasks:
     desc: Lint the code
     cmds:
       - echo "Linting the code..."
+      - go vet -tags "unit pg mysql mongo redis consul integration" ./...
       - golangci-lint run -v --fix
 
   test-all:
