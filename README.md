@@ -435,7 +435,7 @@ After storing the events in a database we need to publish them into an event bus
 In a distributed system where we can have multiple instance replicas of a service, we need to avoid duplication of events being forwarded to the message bus, for performance reasons.
 To avoid duplication and **keep the order of events** we can have only one active instance of the forwarding process/service using a distributed lock to elect the leader.
 
-A feed saves its position in the change stream after each event it forwards, and resumes from it after a restart. If the connection to the database is lost, it reconnects and resumes. Delivery is at least once: after a failure, the events of the last transaction can be forwarded again.
+A feed saves its position in the change stream after each event it forwards, and resumes from it after a restart. If the connection to the database is lost, it reconnects and resumes. If it cannot reconnect within its backoff time (10s by default), it stops with an error, so that its worker can release the lock and be started again. Delivery is at least once: after a failure, the events of the last transaction can be forwarded again.
 
 #### Rebuilding a projection
 
