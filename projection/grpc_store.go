@@ -7,6 +7,7 @@ import (
 	"github.com/oklog/ulid/v2"
 	"github.com/quintans/faults"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/quintans/eventsourcing"
 	pb "github.com/quintans/eventsourcing/api/proto"
@@ -14,30 +15,76 @@ import (
 	"github.com/quintans/eventsourcing/store"
 )
 
+const defaultGrpcTimeout = 10 * time.Second
+
+type grpcOptions struct {
+	timeout     time.Duration
+	dialOptions []grpc.DialOption
+}
+
+type GrpcOption func(*grpcOptions)
+
+// WithGrpcTimeout sets the time limit of a call. The default is 10s.
+func WithGrpcTimeout(timeout time.Duration) GrpcOption {
+	return func(o *grpcOptions) {
+		o.timeout = timeout
+	}
+}
+
+// WithGrpcDialOptions adds dial options, like transport credentials. Without them the connection is not encrypted.
+func WithGrpcDialOptions(options ...grpc.DialOption) GrpcOption {
+	return func(o *grpcOptions) {
+		o.dialOptions = append(o.dialOptions, options...)
+	}
+}
+
+// GrpcRepository retrieves events from a remote event store, served by [StartGrpcServer].
 type GrpcRepository[K eventsourcing.ID, PK eventsourcing.IDPt[K]] struct {
-	address string
+	conn    *grpc.ClientConn
+	client  pb.StoreClient
+	timeout time.Duration
 }
 
 var _ EventsRepository[ulid.ULID] = (*GrpcRepository[ulid.ULID, *ulid.ULID])(nil)
 
-func NewGrpcRepository[K eventsourcing.ID, PK eventsourcing.IDPt[K]](address string) GrpcRepository[K, PK] {
-	return GrpcRepository[K, PK]{
-		address: address,
+// NewGrpcRepository creates a repository with a connection that is shared by all the calls.
+// The connection is established on the first call. Close should be called when the repository is no longer needed.
+func NewGrpcRepository[K eventsourcing.ID, PK eventsourcing.IDPt[K]](address string, options ...GrpcOption) (*GrpcRepository[K, PK], error) {
+	opts := grpcOptions{
+		timeout: defaultGrpcTimeout,
+		// can be overridden by the dial options
+		dialOptions: []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())},
 	}
+	for _, o := range options {
+		o(&opts)
+	}
+
+	conn, err := grpc.NewClient(address, opts.dialOptions...)
+	if err != nil {
+		return nil, faults.Errorf("creating grpc client for '%s': %w", address, err)
+	}
+
+	return &GrpcRepository[K, PK]{
+		conn:    conn,
+		client:  pb.NewStoreClient(conn),
+		timeout: opts.timeout,
+	}, nil
 }
 
-func (c GrpcRepository[K, PK]) GetEvents(ctx context.Context, after, until eventid.EventID, limit int, filter store.Filter) ([]*eventsourcing.Event[K], error) {
-	cli, conn, err := c.dial()
-	if err != nil {
-		return nil, faults.Wrap(err)
-	}
-	defer conn.Close()
+// Close closes the connection.
+func (c *GrpcRepository[K, PK]) Close() error {
+	return faults.Wrap(c.conn.Close())
+}
 
+func (c *GrpcRepository[K, PK]) GetEvents(ctx context.Context, after, until eventid.EventID, limit int, filter store.Filter) ([]*eventsourcing.Event[K], error) {
 	pbFilter := filterToPbFilter(filter)
 
-	ctx, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	r, err := cli.GetEvents(ctx, &pb.GetEventsRequest{
+	if c.timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.timeout)
+		defer cancel()
+	}
+	r, err := c.client.GetEvents(ctx, &pb.GetEventsRequest{
 		AfterEventId: after.String(),
 		UntilEventId: until.String(),
 		Limit:        int32(limit),
@@ -92,12 +139,4 @@ func filterToPbFilter(filter store.Filter) *pb.Filter {
 		Splits:         filter.Splits,
 		SplitIds:       filter.SplitIDs,
 	}
-}
-
-func (c GrpcRepository[K, PK]) dial() (pb.StoreClient, *grpc.ClientConn, error) {
-	conn, err := grpc.Dial(c.address, grpc.WithInsecure())
-	if err != nil {
-		return nil, nil, faults.Errorf("did not connect: %w", err)
-	}
-	return pb.NewStoreClient(conn), conn, nil
 }

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	jsoniter "github.com/json-iterator/go"
 	"github.com/quintans/eventsourcing"
 	"github.com/stretchr/testify/require"
 )
@@ -46,4 +47,29 @@ func TestDecodeExistingEvent(t *testing.T) {
 	require.Equal(t, id, v.(*Foo).GetID())
 	require.Equal(t, "Paulo", v.(*Foo).firstName)
 	require.Equal(t, 7, v.(*Foo).Code)
+}
+
+type tagged struct {
+	Name   string `json:"full_name"`
+	Hidden string `json:"-"`
+	Other  int    `json:",omitempty"`
+	plain  string
+	_skip  string
+}
+
+func (tagged) GetKind() eventsourcing.Kind {
+	return "tagged"
+}
+
+func TestFieldNaming(t *testing.T) {
+	c := New[uuid.UUID]()
+	b, err := c.Encode(tagged{Name: "n", Hidden: "h", Other: 3, plain: "p", _skip: "x"})
+	require.NoError(t, err)
+	require.Equal(t, `{"full_name":"n","other":3,"plain":"p"}`, string(b))
+}
+
+func TestCodecDoesNotChangeTheGlobalJSONConfiguration(t *testing.T) {
+	b, err := jsoniter.Marshal(tagged{Name: "n", plain: "p"})
+	require.NoError(t, err)
+	require.Equal(t, `{"full_name":"n"}`, string(b), "private fields are only included by the codec")
 }

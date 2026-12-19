@@ -161,7 +161,7 @@ logger := ... // slog
 esRepo, _ := mysql.NewStoreWithURL[ids.AggID](dburl) 
 // If the projection is part of another service and we cannot access the database directly
 // we can use the grpc repo
-// esRepo := projection.NewGrpcRepository[ids.AggID](serviceAddr)
+// esRepo, _ := projection.NewGrpcRepository[ids.AggID](serviceAddr)
 
 sub, _ := kafka.NewSubscriberWithBrokers[ids.AggID](ctx, logger, kafkaUris, "my-topic", nil)
 kvStore, _ := mysql.NewKVStoreWithURL(dbConfig.Url, "resumes")
@@ -401,6 +401,8 @@ Polling works with any database supporting transactions. Use when databases lack
 2. Write to both event store and outbox table
 3. Poller queries outbox for new events
 4. Publish events to message bus and delete from outbox
+
+Several pollers can share one outbox. Each one takes only the events selected by its options (`poller.WithAggregateKinds`, `poller.WithDiscriminatorKV`, `poller.WithSplits`) and leaves the others for the poller they belong to. Split IDs are 1-based, as in every other filter.
 
 **Advantages:**
 - Easy to implement

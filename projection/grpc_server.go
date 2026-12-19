@@ -72,18 +72,23 @@ func pbFilterToFilter(pbFilter *pb.Filter) store.Filter {
 	}
 }
 
-func StartGrpcServer[K eventsourcing.ID](ctx context.Context, address string, repo EventsRepository[K]) error {
+// StartGrpcServer serves the events of the repository until the context is done.
+func StartGrpcServer[K eventsourcing.ID](ctx context.Context, address string, repo EventsRepository[K], options ...grpc.ServerOption) error {
 	lis, err := net.Listen("tcp", address)
 	if err != nil {
 		return faults.Errorf("failed to listen: %w", err)
 	}
-	s := grpc.NewServer()
+
+	return ServeGrpc(ctx, lis, repo, options...)
+}
+
+// ServeGrpc serves the events of the repository on the listener until the context is done.
+func ServeGrpc[K eventsourcing.ID](ctx context.Context, lis net.Listener, repo EventsRepository[K], options ...grpc.ServerOption) error {
+	s := grpc.NewServer(options...)
 	pb.RegisterStoreServer(s, &GrpcServer[K]{store: repo})
 
-	go func() {
-		<-ctx.Done()
-		s.GracefulStop()
-	}()
+	stop := context.AfterFunc(ctx, s.GracefulStop)
+	defer stop()
 
 	if err := s.Serve(lis); err != nil {
 		return faults.Errorf("failed to serve: %w", err)

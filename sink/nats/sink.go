@@ -13,15 +13,12 @@ import (
 
 	"github.com/quintans/eventsourcing"
 	"github.com/quintans/eventsourcing/encoding"
-	"github.com/quintans/eventsourcing/log"
 	"github.com/quintans/eventsourcing/sink"
 	"github.com/quintans/eventsourcing/store"
 	"github.com/quintans/eventsourcing/util"
 )
 
 var _ sink.Sinker[*ulid.ULID] = (*Sink[*ulid.ULID])(nil)
-
-const checkPointBuffer = 1_000
 
 type Sink[K eventsourcing.ID] struct {
 	kvStore         store.KVStore
@@ -31,13 +28,7 @@ type Sink[K eventsourcing.ID] struct {
 	js              nats.JetStreamContext
 	totalPartitions uint32
 	codec           sink.Codec[K]
-
-	checkPointCh chan resume
-}
-
-type resume struct {
-	key   string
-	value encoding.Base64
+	resumes         *sink.ResumeSaver
 }
 
 // NewSink instantiate NATS sink
@@ -50,7 +41,6 @@ func NewSink[K eventsourcing.ID, PK eventsourcing.IDPt[K]](kvStore store.KVStore
 		topic:           topic,
 		totalPartitions: totalPartitions,
 		codec:           sink.JSONCodec[K, PK]{},
-		checkPointCh:    make(chan resume, checkPointBuffer),
 	}
 
 	nc, err := nats.Connect(url, options...)
@@ -60,6 +50,7 @@ func NewSink[K eventsourcing.ID, PK eventsourcing.IDPt[K]](kvStore store.KVStore
 	p.nc = nc
 	js, err := nc.JetStream()
 	if err != nil {
+		nc.Close()
 		return nil, faults.Errorf("Could not instantiate Nats jetstream context: %w", err)
 	}
 	p.js = js
@@ -67,31 +58,16 @@ func NewSink[K eventsourcing.ID, PK eventsourcing.IDPt[K]](kvStore store.KVStore
 	for p := uint32(1); p <= totalPartitions; p++ {
 		t, err := ComposeTopic(topic, p)
 		if err != nil {
+			nc.Close()
 			return nil, faults.Wrap(err)
 		}
 		if err := createStream(logger, js, t); err != nil {
+			nc.Close()
 			return nil, faults.Wrap(err)
 		}
 	}
 
-	// saves into the resume db. It is fine if it sporadically fails. It will just pickup from there
-	go func() {
-		for cp := range p.checkPointCh {
-			if cp.key == "" {
-				return
-			}
-
-			ts := cp.value.String()
-			err := p.kvStore.Put(context.Background(), cp.key, ts)
-			if err != nil {
-				logger.Error("Failed to save sink resume key",
-					"topic", cp.key,
-					"resume", ts,
-					log.Err(err),
-				)
-			}
-		}
-	}()
+	p.resumes = sink.NewResumeSaver(p.logger.With("topic", topic), kvStore)
 
 	return p, nil
 }
@@ -100,11 +76,10 @@ func (s *Sink[K]) SetCodec(codec sink.Codec[K]) {
 	s.codec = codec
 }
 
+// Close stops the sink, after saving the pending resume tokens. It can be called more than once.
 func (s *Sink[K]) Close() {
-	if s.nc != nil {
-		s.nc.Close()
-	}
-	s.checkPointCh <- resume{}
+	s.nc.Close()
+	s.resumes.Close()
 }
 
 // ResumeTokens iterates over all the last saved resumed token per partition
@@ -168,7 +143,7 @@ func (s *Sink[K]) Sink(ctx context.Context, e *eventsourcing.Event[K], m sink.Me
 		return faults.Errorf("failed to send message %+v on topic %s: %w", e, natsTopic, err)
 	}
 
-	s.checkPointCh <- resume{key: natsTopic, value: m.ResumeToken}
+	s.resumes.Save(natsTopic, m.ResumeToken)
 
 	return nil
 }

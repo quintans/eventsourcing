@@ -195,17 +195,16 @@ type EsRepository[K eventsourcing.ID, PK eventsourcing.IDPt[K]] struct {
 	allowedKeys             map[string]struct{}
 }
 
+// TryPing pings the database, retrying a few times, until it answers or the context is done.
 func TryPing(ctx context.Context, client *mongo.Client) error {
 	err := retry.Do(
 		func() error {
-			err := client.Ping(ctx, readpref.Primary())
-			if err != nil && errors.Is(err, ctx.Err()) {
-				return retry.Unrecoverable(err)
-			}
-			return faults.Wrapf(err, "pinging")
+			return faults.Wrapf(client.Ping(ctx, readpref.Primary()), "pinging")
 		},
+		retry.Context(ctx),
 		retry.Attempts(3),
 		retry.Delay(time.Second),
+		retry.LastErrorOnly(true),
 	)
 	return faults.Wrapf(err, "database did not respond to ping")
 }

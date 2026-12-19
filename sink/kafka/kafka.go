@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 
 	"github.com/oklog/ulid/v2"
 	"github.com/quintans/faults"
@@ -21,8 +22,6 @@ import (
 
 var _ sink.Sinker[*ulid.ULID] = (*Sink[*ulid.ULID])(nil)
 
-const checkPointBuffer = 1_000
-
 type Sink[K eventsourcing.ID] struct {
 	kvStore       store.KVStore
 	logger        *slog.Logger
@@ -31,13 +30,9 @@ type Sink[K eventsourcing.ID] struct {
 	allPartitions []int32
 	codec         sink.Codec[K]
 	brokers       []string
-
-	checkPointCh chan resume
-}
-
-type resume struct {
-	key   string
-	value encoding.Base64
+	client        sarama.Client
+	resumes       *sink.ResumeSaver
+	closeOnce     sync.Once
 }
 
 // NewSink instantiate a Kafka sink
@@ -76,28 +71,9 @@ func NewSink[K eventsourcing.ID, PK eventsourcing.IDPt[K]](logger *slog.Logger, 
 		producer:      prd,
 		allPartitions: util.NormalizeKafkaPartitions(allPartitions),
 		brokers:       brokers,
-		checkPointCh:  make(chan resume, checkPointBuffer),
+		client:        client,
+		resumes:       sink.NewResumeSaver(logger.With("sink", "kafka", "topic", topic), kvStore),
 	}
-
-	// saves into the resume db. It is fine if it sporadically fails. It will just pickup from there
-	go func() {
-		for cp := range s.checkPointCh {
-			if cp.key == "" {
-				// quit received
-				return
-			}
-
-			ts := cp.value.String()
-			err := s.kvStore.Put(context.Background(), cp.key, ts)
-			if err != nil {
-				logger.Error("Failed to save sink resume key",
-					"topic", topic,
-					"resume", ts,
-					log.Err(err),
-				)
-			}
-		}
-	}()
 
 	return s, nil
 }
@@ -106,11 +82,17 @@ func (s *Sink[K]) SetCodec(codec sink.Codec[K]) {
 	s.codec = codec
 }
 
+// Close stops the sink, after saving the pending resume tokens. It can be called more than once.
 func (s *Sink[K]) Close() {
-	if s.producer != nil {
-		s.producer.Close()
-	}
-	s.checkPointCh <- resume{} // signal quit
+	s.closeOnce.Do(func() {
+		if err := s.producer.Close(); err != nil {
+			s.logger.Warn("Failed to close producer", log.Err(err))
+		}
+		if err := s.client.Close(); err != nil {
+			s.logger.Warn("Failed to close client", log.Err(err))
+		}
+	})
+	s.resumes.Close()
 }
 
 // ResumeTokens iterates over all the last saved resumed token per partition
@@ -178,7 +160,7 @@ func (s *Sink[K]) Sink(_ context.Context, e *eventsourcing.Event[K], m sink.Meta
 	if err != nil {
 		return faults.Wrap(err)
 	}
-	s.checkPointCh <- resume{key: topic, value: m.ResumeToken}
+	s.resumes.Save(topic, m.ResumeToken)
 
 	return nil
 }

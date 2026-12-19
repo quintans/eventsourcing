@@ -5,7 +5,6 @@ package worker_test
 import (
 	"context"
 	"fmt"
-	"slices"
 	"testing"
 	"time"
 
@@ -43,19 +42,6 @@ func setupConsul(t *testing.T) string {
 	time.Sleep(2 * time.Second) // hackish wait strategy
 
 	return fmt.Sprintf("%s:%s", ip, port.Port())
-}
-
-func peerWorkers(t *testing.T, ledger worker.Ledger) map[string][]string {
-	peers, err := ledger.Peers(context.Background())
-	require.NoError(t, err)
-
-	out := map[string][]string{}
-	for _, p := range peers {
-		workers := slices.Clone(p.Workers)
-		slices.Sort(workers)
-		out[p.Name] = workers
-	}
-	return out
 }
 
 func TestConsulLedger(t *testing.T) {
