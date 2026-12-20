@@ -255,13 +255,13 @@ func (r *Repository[K, PK]) GetSnapshot(ctx context.Context, aggregateID K) (eve
 	}
 
 	query := strings.Builder{}
-	query.WriteString(fmt.Sprintf("SELECT * FROM %s WHERE aggregate_id = ?", r.cfg.SnapshotsTable))
+	fmt.Fprintf(&query, "SELECT * FROM %s WHERE aggregate_id = ?", r.cfg.SnapshotsTable)
 	args := []any{aggregateID.String()}
 
 	disc := r.discriminatorMerge(ctx, store.OnRetrieve)
 	for k, v := range disc {
 		args = append(args, v)
-		query.WriteString(fmt.Sprintf(" AND %s%s = ?", store.DiscriminatorColumnPrefix, k))
+		fmt.Fprintf(&query, " AND %s%s = ?", store.DiscriminatorColumnPrefix, k)
 	}
 	query.WriteString(" ORDER BY id DESC LIMIT 1")
 
@@ -369,7 +369,7 @@ func (r *Repository[K, PK]) insertSnapshot(ctx context.Context, x store.Session,
 
 func (r *Repository[K, PK]) GetAggregateEvents(ctx context.Context, aggregateID K, snapVersion int) ([]*eventsourcing.Event[K], error) {
 	var query strings.Builder
-	query.WriteString(fmt.Sprintf("SELECT * FROM %s WHERE aggregate_id = ? AND migration = 0", r.cfg.EventsTable))
+	fmt.Fprintf(&query, "SELECT * FROM %s WHERE aggregate_id = ? AND migration = 0", r.cfg.EventsTable)
 	args := []any{aggregateID.String()}
 	if snapVersion > -1 {
 		query.WriteString(" AND aggregate_version > ?")
@@ -378,7 +378,7 @@ func (r *Repository[K, PK]) GetAggregateEvents(ctx context.Context, aggregateID 
 	disc := r.discriminatorMerge(ctx, store.OnRetrieve)
 	for k, v := range disc {
 		args = append(args, v)
-		query.WriteString(fmt.Sprintf(" AND %s%s = ?", store.DiscriminatorColumnPrefix, k))
+		fmt.Fprintf(&query, " AND %s%s = ?", store.DiscriminatorColumnPrefix, k)
 	}
 	query.WriteString(" ORDER BY aggregate_version ASC")
 
@@ -445,7 +445,7 @@ func (r *Repository[K, PK]) GetEvents(ctx context.Context, after, until eventid.
 		return nil, err
 	}
 	var query strings.Builder
-	query.WriteString(fmt.Sprintf("SELECT * FROM %s WHERE id > ? AND id <= ? AND migration = 0", r.cfg.EventsTable))
+	fmt.Fprintf(&query, "SELECT * FROM %s WHERE id > ? AND id <= ? AND migration = 0", r.cfg.EventsTable)
 	args := []any{after.String(), until.String()}
 	disc := r.discriminatorMerge(ctx, store.OnRetrieve)
 	args = buildFilter(&query, " AND ", disc, filter, args)
@@ -472,7 +472,7 @@ func (r *Repository[K, PK]) GetPendingEvents(ctx context.Context, outboxTable st
 		return nil, err
 	}
 	var query strings.Builder
-	query.WriteString(fmt.Sprintf("SELECT * FROM %s WHERE id IN (SELECT id FROM %s)", r.cfg.EventsTable, outboxTable))
+	fmt.Fprintf(&query, "SELECT * FROM %s WHERE id IN (SELECT id FROM %s)", r.cfg.EventsTable, outboxTable)
 	args := buildFilter(&query, " AND ", nil, filter, nil)
 	query.WriteString(" ORDER BY id ASC")
 	if batchSize > 0 {

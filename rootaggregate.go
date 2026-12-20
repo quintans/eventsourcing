@@ -120,7 +120,7 @@ var (
 	ErrWrongHandlerOutput = errors.New("handler should not return anything")
 )
 
-var eventerInterface = reflect.TypeOf((*Eventer)(nil)).Elem()
+var eventerInterface = reflect.TypeFor[Eventer]()
 
 // HandlerCall calls event handlers method using reflection.
 // The handler methods must have the signature Handle<Event>(Event).
@@ -133,7 +133,7 @@ var eventerInterface = reflect.TypeOf((*Eventer)(nil)).Elem()
 //	}
 func HandlerCall[K ID](a Aggregater[K], event Eventer) error {
 	var name string
-	if t := reflect.TypeOf(event); t.Kind() == reflect.Ptr {
+	if t := reflect.TypeOf(event); t.Kind() == reflect.Pointer {
 		name = t.Elem().Name()
 	} else {
 		name = t.Name()

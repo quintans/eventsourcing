@@ -230,9 +230,7 @@ func NewStoreWithURI[K eventsourcing.ID, PK eventsourcing.IDPt[K]](ctx context.C
 // NewStore creates a new instance of MongoEsRepository
 func NewStore[K eventsourcing.ID, PK eventsourcing.IDPt[K]](ctx context.Context, client *mongo.Client, database string, opts ...Option[K, PK]) (*EsRepository[K, PK], error) {
 	r := &EsRepository[K, PK]{
-		Repository: Repository{
-			client: client,
-		},
+		client:                  client,
 		dbName:                  database,
 		eventsCollectionName:    defaultEventsCollection,
 		snapshotsCollectionName: defaultSnapshotsCollection,
@@ -364,8 +362,7 @@ func (r *EsRepository[K, PK]) applyTxHandlers(ctx context.Context, doc *Event, i
 }
 
 func isMongoDup(err error) bool {
-	var e mongo.WriteException
-	if errors.As(err, &e) {
+	if e, ok := errors.AsType[mongo.WriteException](err); ok {
 		for _, we := range e.WriteErrors {
 			if we.Code == mongoUniqueViolation {
 				return true

@@ -60,14 +60,14 @@ func (m *Message[K]) String() string {
 }
 
 type messageJSON struct {
-	ID               eventid.EventID             `json:"id,omitempty"`
+	ID               eventid.EventID             `json:"id"`
 	AggregateID      string                      `json:"aggregate_id,omitempty"`
 	AggregateVersion uint32                      `json:"aggregate_version,omitzero"`
 	AggregateKind    eventsourcing.Kind          `json:"aggregate_kind,omitempty"`
 	Kind             eventsourcing.Kind          `json:"kind,omitempty"`
 	Body             encoding.Base64             `json:"body,omitempty"`
 	Discriminator    eventsourcing.Discriminator `json:"discriminator,omitempty"`
-	CreatedAt        time.Time                   `json:"created_at,omitempty"`
+	CreatedAt        time.Time                   `json:"created_at"`
 }
 
 type JSONCodec[K eventsourcing.ID, PK eventsourcing.IDPt[K]] struct{}

@@ -177,10 +177,8 @@ func resume[K eventsourcing.ID](
 			var wg sync.WaitGroup
 			errsCh := make(chan error, catchupSplits)
 			for split := 1; split <= catchupSplits; split++ {
-				wg.Add(1)
 
-				go func() {
-					defer wg.Done()
+				wg.Go(func() {
 
 					err := catching[K](catchupCtx, logger, name, esRepo, after, until, uint32(catchupSplits), uint32(split), projection, resumeCh)
 					if err != nil {
@@ -192,7 +190,7 @@ func resume[K eventsourcing.ID](
 						errsCh <- err
 						return
 					}
-				}()
+				})
 			}
 
 			wg.Wait()

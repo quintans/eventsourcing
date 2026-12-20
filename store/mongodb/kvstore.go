@@ -39,9 +39,7 @@ func NewKVStore(client *mongo.Client, dbName, collection string) KVStore {
 	c := client.Database(dbName).Collection(collection)
 
 	return KVStore{
-		Repository: Repository{
-			client: client,
-		},
+		client:     client,
 		collection: c,
 	}
 }
