@@ -2,6 +2,7 @@ package test
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"sync"
 
@@ -43,9 +44,7 @@ func (s *MockSinkData[K]) LastResumes() map[uint32]encoding.Base64 {
 	defer s.mu.Unlock()
 
 	msgs := map[uint32]encoding.Base64{}
-	for k, v := range s.lastResumes {
-		msgs[k] = v
-	}
+	maps.Copy(msgs, s.lastResumes)
 
 	return msgs
 }

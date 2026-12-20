@@ -168,9 +168,7 @@ func MergeCtxDiscriminator(ctx context.Context, disc Discriminator) context.Cont
 	// clone so that the map held by the parent context is never mutated
 	m := maps.Clone(DiscriminatorFromCtx(ctx))
 
-	for k, v := range disc {
-		m[k] = v
-	}
+	maps.Copy(m, disc)
 
 	return context.WithValue(ctx, discriminatorKey{}, m)
 }
@@ -360,7 +358,7 @@ func (es EventStore[T, K, PK]) save(
 	gen := eventid.NewGenerator(updatedAt)
 	tName := aggregate.GetKind()
 	details := make([]EventRecordDetail, eventsLen)
-	for i := 0; i < eventsLen; i++ {
+	for i := range eventsLen {
 		e := events[i]
 		body, er := es.codec.Encode(e)
 		if er != nil {

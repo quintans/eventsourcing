@@ -190,12 +190,6 @@ func TestNATSProjectionAfterData(t *testing.T) {
 	sinker.Close()
 }
 
-// natsContainer represents the nats container type used in the module
-type natsContainer struct {
-	testcontainers.Container
-	URI string
-}
-
 // runContainer creates an instance of the nats container type
 func runNatsContainer() string {
 	ctx := context.Background()
@@ -230,7 +224,7 @@ func runNatsContainer() string {
 
 func projectionFromNATS(t *testing.T, ctx context.Context, uri, topic string, esRepo *mysql.EsRepository[ids.AggID, *ids.AggID], kvStore *integration.MockKVStore) *integration.ProjectionMock[ids.AggID] {
 	// create projection
-	proj := integration.NewProjectionMock[ids.AggID](test.RandStr("balances"), test.NewJSONCodec())
+	proj := integration.NewProjectionMock(test.RandStr("balances"), test.NewJSONCodec())
 
 	part := projection.ConsumerTopic{
 		Topic:      topic,
@@ -241,7 +235,7 @@ func projectionFromNATS(t *testing.T, ctx context.Context, uri, topic string, es
 	require.NoError(t, err)
 
 	// repository here could be remote, like GrpcRepository
-	projector := projection.Project[ids.AggID](logger, nil, esRepo, sub, proj, kvStore, 1)
+	projector := projection.Project(logger, nil, esRepo, sub, proj, kvStore, 1)
 	ok, err := projector.Start(ctx)
 	require.NoError(t, err)
 	require.True(t, ok)

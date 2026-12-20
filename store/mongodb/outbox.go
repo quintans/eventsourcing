@@ -43,9 +43,7 @@ type OutboxRepository[K eventsourcing.ID] struct {
 
 func NewOutboxStore[K eventsourcing.ID](client *mongo.Client, database, collectionName string, eventsRepo EventsRepository[K]) (*OutboxRepository[K], error) {
 	r := &OutboxRepository[K]{
-		Repository: Repository{
-			client: client,
-		},
+		client:         client,
 		dbName:         database,
 		collectionName: collectionName,
 		eventsRepo:     eventsRepo,

@@ -1,5 +1,7 @@
 package util
 
+import "maps"
+
 import "hash/fnv"
 
 func IfZero[T comparable](test, def T) T {
@@ -29,9 +31,7 @@ func NormalizeKafkaPartitions(p []int32) []int32 {
 func MapMerge[K comparable, V any](ms ...map[K]V) map[K]V {
 	out := map[K]V{}
 	for _, m := range ms {
-		for k, v := range m {
-			out[k] = v
-		}
+		maps.Copy(out, m)
 	}
 	return out
 }

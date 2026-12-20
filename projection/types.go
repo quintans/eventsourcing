@@ -128,7 +128,7 @@ func FromMessage[K eventsourcing.ID](m *sink.Message[K]) *Event[K] {
 
 type Token struct {
 	Done    bool            `json:"done"`
-	EventID eventid.EventID `json:"eventID,omitempty"`
+	EventID eventid.EventID `json:"eventID"`
 }
 
 func ParseToken(s string) (_ Token, e error) {

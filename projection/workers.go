@@ -73,7 +73,7 @@ func PartitionedCompetingWorkers[K eventsourcing.ID](
 	}
 
 	var wrks []*worker.RunWorker
-	for x := uint32(0); x < partitions; x++ {
+	for x := range partitions {
 		w, err := createProjector(
 			ctx,
 			logger,

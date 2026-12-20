@@ -25,9 +25,7 @@ func setup() tpg.DBConfig {
 	tcpPort := strconv.Itoa(dbConfig.Port)
 
 	req := testcontainers.ContainerRequest{
-		FromDockerfile: testcontainers.FromDockerfile{
-			Context: ".",
-		},
+		Context: ".",
 		// Image:        "postgres:12.3",
 		ExposedPorts: []string{tcpPort + "/tcp"},
 		Env: map[string]string{
