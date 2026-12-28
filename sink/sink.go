@@ -43,11 +43,12 @@ type Message[K eventsourcing.ID] struct {
 	Kind             eventsourcing.Kind
 	Body             encoding.Base64
 	Discriminator    eventsourcing.Discriminator
+	Metadata         eventsourcing.Metadata
 	CreatedAt        time.Time
 }
 
 func (m *Message[K]) String() string {
-	return fmt.Sprintf(`{ID: %s, AggregateID: %s, AggregateVersion: %d, AggregateKind: %s, Kind: %s, Body: %s, Discriminator: %s, CreatedAt: %s}`,
+	return fmt.Sprintf(`{ID: %s, AggregateID: %s, AggregateVersion: %d, AggregateKind: %s, Kind: %s, Body: %s, Discriminator: %s, Metadata: %s, CreatedAt: %s}`,
 		m.ID,
 		m.AggregateID,
 		m.AggregateVersion,
@@ -55,6 +56,7 @@ func (m *Message[K]) String() string {
 		m.Kind,
 		m.Body,
 		m.Discriminator,
+		m.Metadata,
 		m.CreatedAt,
 	)
 }
@@ -67,6 +69,7 @@ type messageJSON struct {
 	Kind             eventsourcing.Kind          `json:"kind,omitempty"`
 	Body             encoding.Base64             `json:"body,omitempty"`
 	Discriminator    eventsourcing.Discriminator `json:"discriminator,omitempty"`
+	Metadata         eventsourcing.Metadata      `json:"metadata,omitempty"`
 	CreatedAt        time.Time                   `json:"created_at"`
 }
 
@@ -81,6 +84,7 @@ func (JSONCodec[K, PK]) Encode(e *eventsourcing.Event[K]) ([]byte, error) {
 		Kind:             e.Kind,
 		Body:             e.Body,
 		Discriminator:    e.Discriminator,
+		Metadata:         e.Metadata,
 		CreatedAt:        e.CreatedAt,
 	}
 	b, err := json.Marshal(msgJ)
@@ -109,6 +113,7 @@ func (JSONCodec[K, PK]) Decode(data []byte) (*Message[K], error) {
 		Kind:             e.Kind,
 		Body:             e.Body,
 		Discriminator:    e.Discriminator,
+		Metadata:         e.Metadata,
 		CreatedAt:        e.CreatedAt,
 	}
 
@@ -124,6 +129,7 @@ func ToMessage[K eventsourcing.ID](e *eventsourcing.Event[K]) *Message[K] {
 		Kind:             e.Kind,
 		Body:             e.Body,
 		Discriminator:    e.Discriminator,
+		Metadata:         e.Metadata,
 		CreatedAt:        e.CreatedAt,
 	}
 }

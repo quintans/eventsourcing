@@ -300,6 +300,10 @@ func (h *binlogHandler[K, PK]) OnRow(e *canal.RowsEvent) (err error) {
 			}
 			disc[v.Name[len(store.DiscriminatorColumnPrefix):]] = c
 		}
+		meta, err := r.getAsMetadata()
+		if err != nil {
+			return faults.Errorf("event '%s': %w", id, err)
+		}
 		event := &eventsourcing.Event[K]{
 			ID:               id,
 			AggregateID:      *aggID,
@@ -309,6 +313,7 @@ func (h *binlogHandler[K, PK]) OnRow(e *canal.RowsEvent) (err error) {
 			Kind:             eventsourcing.Kind(r.getAsString("kind")),
 			Body:             r.getStringAsBytes("body"),
 			Discriminator:    disc,
+			Metadata:         meta,
 			CreatedAt:        r.getAsTimeDate("created_at"),
 			Migrated:         r.getAsBool("migrated"),
 		}
@@ -362,6 +367,20 @@ func (r *rec) getStringAsBytes(colName string) []byte {
 		return nil
 	}
 	return []byte(s)
+}
+
+func (r *rec) getAsMetadata() (eventsourcing.Metadata, error) {
+	// the type depends on the database, since in MariaDB a JSON column is a text one
+	switch v := r.find(store.MetadataColumn).(type) {
+	case nil:
+		return nil, nil
+	case string:
+		return store.DecodeMetadata([]byte(v))
+	case []byte:
+		return store.DecodeMetadata(v)
+	default:
+		return nil, faults.Errorf("unexpected type %T in column '%s'", v, store.MetadataColumn)
+	}
 }
 
 func (r *rec) getAsString(colName string) string {

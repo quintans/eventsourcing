@@ -193,6 +193,7 @@ func (f *Feed[K, PK]) stream(
 			Kind:             eventDoc.Kind,
 			Body:             eventDoc.Body,
 			Discriminator:    toDiscriminator(eventDoc.Discriminator),
+			Metadata:         eventDoc.Metadata,
 			CreatedAt:        eventDoc.CreatedAt,
 			Migrated:         eventDoc.Migrated,
 		}

@@ -42,4 +42,5 @@ message Event {
 	bytes body = 6;
 	map<string, string> discriminators = 7;
 	google.protobuf.Timestamp created_at = 8;
+	map<string, string> metadata = 9;
 }

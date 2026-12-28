@@ -213,6 +213,14 @@ func (r *EsRepository[K, PK]) createSchema(dbx *sqlx.DB) error {
 	if count == 0 {
 		sqls = append(sqls, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR (%d) NULL`, r.EventsTable(), eventsourcing.MaxIdempotencyKeySize))
 	}
+	count = 0
+	err = dbx.Get(&count, "SELECT count(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name=$1 AND column_name=$2", r.EventsTable(), store.MetadataColumn)
+	if err != nil {
+		return faults.Wrap(err)
+	}
+	if count == 0 {
+		sqls = append(sqls, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s JSONB NULL`, r.EventsTable(), store.MetadataColumn))
+	}
 	idemIndex := r.EventsTable() + "_idem_key_uk"
 	count = 0
 	// the server truncates long names

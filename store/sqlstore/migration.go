@@ -183,6 +183,7 @@ func (r *Repository[K, PK]) saveMigration(
 				Kind:             mig.Kind,
 				Body:             mig.Body,
 				Discriminator:    disc,
+				Metadata:         mig.Metadata,
 				CreatedAt:        now,
 				Migrated:         true,
 			}

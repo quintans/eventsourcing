@@ -272,3 +272,32 @@ func Example_idempotentChanges() {
 		return a, a.Deposit(5)
 	}, eventsourcing.WithIdempotencyKey("refunds/"+eventID))
 }
+
+func Example_metadata() {
+	repo, _ := mysql.NewStoreWithURL[ids.AggID](dbURL)
+	es, _ := eventsourcing.NewEventStore[*test.Account](repo, test.NewJSONCodec())
+
+	var (
+		id                ids.AggID
+		userID, requestID string
+	)
+
+	// all the events created with this context are saved with the metadata
+	ctx := eventsourcing.SetCtxMetadata(ctx, eventsourcing.Metadata{
+		"actor":          userID,
+		"correlation_id": requestID,
+	})
+	_ = es.Update(ctx, id, func(a *test.Account) (*test.Account, error) {
+		return a, a.Deposit(5)
+	})
+
+	// When handling an event, pass its metadata on to the changes that it causes.
+	handle := func(ctx context.Context, msg projection.Message[ids.AggID]) error {
+		ctx = eventsourcing.SetCtxMetadata(ctx, msg.Message.Metadata)
+		ctx = eventsourcing.MergeCtxMetadata(ctx, eventsourcing.Metadata{"causation_id": msg.Message.ID.String()})
+		return es.Update(ctx, id, func(a *test.Account) (*test.Account, error) {
+			return a, a.Deposit(5)
+		})
+	}
+	_ = handle
+}

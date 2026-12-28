@@ -38,6 +38,7 @@ go get github.com/quintans/eventsourcing
 * **Idempotent Changes**: Commands that can be safely repeated
 * **GDPR Compliance**: Event forgetting capabilities
 * **Discriminators**: Additional fields/columns for event filtering
+* **Event Metadata**: Who made a change, correlation IDs, or anything else about the circumstances of an event
 * **Reactive Streaming**: Real-time database change propagation to message buses
 * **Outbox Pattern**: Reliable event publishing with polling mechanism
 * **Transaction Hooks**: Custom logic execution during event persistence
@@ -275,6 +276,35 @@ _ = projection.CatchUpOptions{Discriminator: filter.Discriminator}
 ```
 
 A discriminator can also be set for all the events of a repository, with `WithDiscriminator`, or computed for each call, with `WithDiscriminatorHook`.
+
+### Event Metadata
+
+Metadata has the circumstances in which an event was created, such as who made the change or the ID of the request. It is saved with the events and delivered to the projections. The keys are free and don't need to be declared.
+
+```go
+// all the events created with this context are saved with the metadata
+ctx := eventsourcing.SetCtxMetadata(ctx, eventsourcing.Metadata{
+	"actor":          userID,
+	"correlation_id": requestID,
+})
+_ = es.Update(ctx, id, func(a *test.Account) (*test.Account, error) {
+	return a, a.Deposit(5)
+})
+
+// When handling an event, pass its metadata on to the changes that it causes.
+handle := func(ctx context.Context, msg projection.Message[ids.AggID]) error {
+	ctx = eventsourcing.SetCtxMetadata(ctx, msg.Message.Metadata)
+	ctx = eventsourcing.MergeCtxMetadata(ctx, eventsourcing.Metadata{"causation_id": msg.Message.ID.String()})
+	return es.Update(ctx, id, func(a *test.Account) (*test.Account, error) {
+		return a, a.Deposit(5)
+	})
+}
+```
+
+- To select events by a value, such as a tenant, use a [discriminator](#discriminators). Metadata is not used to filter events.
+- The aggregates don't receive it. What affects their state belongs in the event.
+- `Forget` does not change it, so it must not have personal data. Use the ID of the user instead of the name or the email.
+- A [migration](#event-migration) keeps it if the handler uses `DefaultEventMigration` or copies `Metadata`.
 
 ### Outbox and Polling
 
@@ -744,6 +774,7 @@ Breaking changes in the latest revision:
 - **The NATS durable consumers are kept when a projection stops**, instead of being deleted. Projections that were stopped by an older release catch up once more in their next start.
 - **The tables have new columns**, added when the store is created: `idempotency_key`, with a unique index, in the events table and `state_version` in the snapshots table. MongoDB has a new index in the events collection. See [below](#adding-the-idempotency-key-to-a-large-events-table) for large tables.
 - **`EsRepository` has a new method, `HasIdempotencyKey`**, and `EventStorer.Update` accepts options. Custom repositories also have to save `EventRecord.IdempotencyKey` and `Snapshot.StateVersion`, and to delete a snapshot when the function given to `Forget` returns `ErrDiscardSnapshot`.
+- **The events table has a new `metadata` column**, `JSONB` in PostgreSQL and `JSON` in MySQL, added when the store is created. Custom repositories have to save `EventRecord.Metadata`, and custom sink codecs have to include `Event.Metadata`.
 - **A snapshot that cannot be loaded no longer fails `Retrieve` and `Update`.** The error goes to `EsSnapshotErrorHandler`.
 - `jsoncodec` no longer changes the global jsoniter configuration.
 - **The PostgreSQL feed forwards the stored events when its replication slot is missing**, including all the existing events on its first run. It needs PostgreSQL 12 or later and select permission on the events table. Its resume tokens now include an event ID. Tokens saved by older releases are accepted, but if the slot is missing all the events are forwarded again. An older release cannot read the new tokens.
@@ -762,7 +793,7 @@ ALTER TABLE events ADD COLUMN idempotency_key VARBINARY(255) NULL;
 CREATE UNIQUE INDEX evt_idem_key_uk ON events (aggregate_id, idempotency_key);
 ```
 
-With MySQL, upgrade the services that run the feed before adding the column. The feed of older releases stops when it reads the events from before a column was added.
+With MySQL, upgrade the services that run the feed before adding this column or the `metadata` one. The feed of older releases stops when it reads the events from before a column was added.
 
 With MongoDB and `WithSkipSchemaCreation`, create the index by hand.
 

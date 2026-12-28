@@ -66,6 +66,7 @@ func (r *memRepo) SaveEvent(_ context.Context, rec *eventsourcing.EventRecord[id
 			AggregateKind:    rec.AggregateKind,
 			Kind:             d.Kind,
 			Body:             d.Body,
+			Metadata:         rec.Metadata,
 			CreatedAt:        rec.CreatedAt,
 		})
 	}

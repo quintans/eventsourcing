@@ -94,7 +94,15 @@ func requireBalance(t *testing.T, es eventStore, id ids.AggID, balance int64) {
 	require.Equal(t, "Paulo", acc.Owner())
 }
 
-// Run tests the snapshot versions and the idempotency keys. The repository must have snapshots enabled.
+// Metadata has the values that are harder to store.
+var Metadata = eventsourcing.Metadata{
+	"actor":          `José "Zé" 🙂`,
+	"correlation_id": "c-1",
+	"trace.id":       "a\\b\n",
+	"$reason":        "",
+}
+
+// Run tests the snapshot versions, the idempotency keys and the metadata. The repository must have snapshots enabled.
 func Run(t *testing.T, repo eventsourcing.EsRepository[ids.AggID]) {
 	t.Helper()
 
@@ -239,6 +247,21 @@ func Run(t *testing.T, repo eventsourcing.EsRepository[ids.AggID]) {
 		requireBalance(t, es, id, 111)
 	})
 
+	t.Run("metadata is saved in all the events of a change", func(t *testing.T) {
+		es := (&fixture{repo: repo}).release(t, 0, false)
+		acc, err := test.NewAccount("Paulo", 100)
+		require.NoError(t, err)
+		require.NoError(t, acc.Deposit(10))
+		require.NoError(t, es.Create(eventsourcing.SetCtxMetadata(t.Context(), Metadata), &account{Account: acc}))
+		id := acc.GetID()
+		require.NoError(t, es.Update(t.Context(), id, deposit(1)))
+		other := eventsourcing.Metadata{"actor": "u-2"}
+		require.NoError(t, es.Update(eventsourcing.SetCtxMetadata(t.Context(), other), id, deposit(1)))
+
+		requireMetadata(t, repo, id, Metadata, Metadata, nil, other)
+		requireBalance(t, es, id, 112)
+	})
+
 	t.Run("invalid keys", func(t *testing.T) {
 		es := (&fixture{repo: repo}).release(t, 0, false)
 		id := create(t, es)
@@ -250,6 +273,45 @@ func Run(t *testing.T, repo eventsourcing.EsRepository[ids.AggID]) {
 		require.ErrorIs(t, err, eventsourcing.ErrUnknownAggregateID)
 		requireBalance(t, es, id, 110)
 	})
+}
+
+// RunMigration tests that the metadata is kept by a migration.
+func RunMigration(t *testing.T, repo eventsourcing.EsRepository[ids.AggID]) {
+	t.Helper()
+
+	es := (&fixture{repo: repo}).release(t, 0, false)
+	id := create(t, es)
+	require.NoError(t, es.Update(eventsourcing.SetCtxMetadata(t.Context(), Metadata), id, func(a *account) (*account, error) {
+		return a, a.UpdateOwner("Pereira")
+	}))
+
+	err := repo.MigrateInPlaceCopyReplace(t.Context(), 1, 0, nil, nil,
+		func(events []*eventsourcing.Event[ids.AggID]) ([]*eventsourcing.EventMigration, error) {
+			var out []*eventsourcing.EventMigration
+			for _, e := range events {
+				m := eventsourcing.DefaultEventMigration(e)
+				if m.Kind == test.KindOwnerUpdated {
+					m.Kind = "OwnerRenamed"
+				}
+				out = append(out, m)
+			}
+			return out, nil
+		},
+		test.KindAccount, test.KindAccount, test.KindOwnerUpdated,
+	)
+	require.NoError(t, err)
+	requireMetadata(t, repo, id, nil, nil, Metadata)
+}
+
+func requireMetadata(t *testing.T, repo eventsourcing.EsRepository[ids.AggID], id ids.AggID, want ...eventsourcing.Metadata) {
+	t.Helper()
+	events, err := repo.GetAggregateEvents(t.Context(), id, -1)
+	require.NoError(t, err)
+	var got []eventsourcing.Metadata
+	for _, e := range events {
+		got = append(got, e.Metadata)
+	}
+	require.Equal(t, want, got)
 }
 
 // RunUpgrade tests a store created by an older release. The function downgrade removes from the database

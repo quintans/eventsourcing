@@ -54,6 +54,7 @@ type Event struct {
 	Migration        int                `db:"migration"`
 	Migrated         bool               `db:"migrated"`
 	IdempotencyKey   store.NilString    `db:"idempotency_key,omitempty"`
+	Metadata         store.NilString    `db:"metadata,omitempty"`
 }
 
 var dbConfig DBConfig
