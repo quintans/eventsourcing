@@ -44,3 +44,13 @@ func TestIDsGeneratedAtTheSameTimeAreUnique(t *testing.T) {
 		})
 	}
 }
+
+func TestMaxIsLaterThanAnyOther(t *testing.T) {
+	require.Positive(t, eventid.Max.Compare(eventid.NewWithTime(time.Now().AddDate(1000, 0, 0))))
+
+	// the databases compare the text
+	require.Greater(t, eventid.Max.String(), eventid.New().String())
+	parsed, err := eventid.Parse(eventid.Max.String())
+	require.NoError(t, err)
+	require.Equal(t, eventid.Max, parsed)
+}

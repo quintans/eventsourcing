@@ -3,6 +3,7 @@ package projection
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"time"
 
@@ -60,6 +61,8 @@ func (r ResumeKey) String() string {
 type ConsumerOptions[K eventsourcing.ID] struct {
 	Filter  func(e *sink.Message[K]) bool
 	AckWait time.Duration
+	// StartPosition is where to start from, as returned by [Positioner]. It takes precedence over the start time.
+	StartPosition string
 }
 
 type ConsumerOption[K eventsourcing.ID] func(*ConsumerOptions[K])
@@ -73,6 +76,13 @@ func WithFilter[K eventsourcing.ID](filter func(e *sink.Message[K]) bool) Consum
 func WithAckWait[K eventsourcing.ID](ackWait time.Duration) ConsumerOption[K] {
 	return func(o *ConsumerOptions[K]) {
 		o.AckWait = ackWait
+	}
+}
+
+// WithStartPosition starts the consumer from a position returned by [Positioner].
+func WithStartPosition[K eventsourcing.ID](position string) ConsumerOption[K] {
+	return func(o *ConsumerOptions[K]) {
+		o.StartPosition = position
 	}
 }
 
@@ -91,6 +101,25 @@ type Resumer interface {
 	// CanResume reports whether StartConsumer, without a start time, continues from the last position of the projection
 	// without missing messages. It must return false if it cannot be sure.
 	CanResume(ctx context.Context, projectionName string) (bool, error)
+}
+
+// ErrPositionExpired is returned for a position that the message bus no longer has, or that is not of this consumer.
+var ErrPositionExpired = errors.New("the message bus no longer has all the messages after the position")
+
+// Positioner is implemented by a [Consumer] that can start from a position of the message bus.
+//
+// The position is recorded before replaying the event store. An event is published after it is committed, so what the
+// replay misses is after the position. Without it, the messages to consume after a replay are selected by time,
+// and some can be missed if the clocks differ or if a transaction takes too long.
+//
+// StartConsumer must support [WithStartPosition], returning [ErrPositionExpired] like CheckPosition.
+type Positioner interface {
+	// Position returns the current end of the message bus or, if it comes first, the position that it had before the
+	// overlap. The overlap is for the events that are published slightly before they can be read from the database.
+	// The format is private to the consumer.
+	Position(ctx context.Context, overlap time.Duration) (string, error)
+	// CheckPosition returns ErrPositionExpired if the message bus no longer has all the messages after the position.
+	CheckPosition(ctx context.Context, position string) error
 }
 
 type ConsumerHandler[K eventsourcing.ID] func(ctx context.Context, e *sink.Message[K], partition uint32, seq uint64) error
@@ -199,8 +228,12 @@ type (
 )
 
 type CatchUpOptions struct {
+	// StartOffset is how recent the events read in pages can be. The default is 1 minute.
+	// The ones after it are read all at once, so that they are not out of order if one was committed late.
+	// It is also how much of what was already in the message bus is consumed again after the replay.
 	StartOffset time.Duration
 	// CatchUpWindow is for how long the message bus is trusted to keep the messages. The default is 3 days.
+	// It is not used if the consumer is a [Positioner] and a [Resumer], which ask the message bus instead.
 	// A catchup that takes longer is followed by another one, before consuming the message bus.
 	// If the consumer is not a [Resumer], a restart after this time since the last catchup does another one.
 	CatchUpWindow        time.Duration

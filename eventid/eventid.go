@@ -21,6 +21,15 @@ var (
 	Zero                 EventID
 )
 
+// Max is later than any other ID.
+var Max = func() EventID {
+	var e EventID
+	for i := range e.u {
+		e.u[i] = 0xFF
+	}
+	return e
+}()
+
 type EventID struct {
 	u ulid.ULID
 }

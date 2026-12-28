@@ -2,6 +2,7 @@ package nats
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -73,6 +74,7 @@ func WithMsgCodec[K eventsourcing.ID](codec sink.Codec[K]) SubOption[K] {
 var (
 	_ projection.Consumer[*ulid.ULID] = (*Subscriber[*ulid.ULID])(nil)
 	_ projection.Resumer              = (*Subscriber[*ulid.ULID])(nil)
+	_ projection.Positioner           = (*Subscriber[*ulid.ULID])(nil)
 )
 
 type Subscriber[K eventsourcing.ID] struct {
@@ -113,6 +115,108 @@ func (s *Subscriber[K]) Topic() string {
 	return s.topic.Topic
 }
 
+// streamPosition is a position in the stream of a partition.
+type streamPosition struct {
+	// Created identifies the stream, because the sequences start again if it is recreated.
+	Created time.Time `json:"created"`
+	// Next is the sequence of the first message to consume.
+	Next uint64 `json:"next"`
+}
+
+// Position returns, as JSON, the sequence of the next message of each partition. See [projection.Positioner].
+func (s *Subscriber[K]) Position(ctx context.Context, overlap time.Duration) (string, error) {
+	since := time.Now().Add(-overlap)
+	positions := map[uint32]streamPosition{}
+	for _, part := range s.topic.Partitions {
+		stream, err := snats.ComposeTopic(s.topic.Topic, part)
+		if err != nil {
+			return "", faults.Wrap(err)
+		}
+		// read first, so that a message arriving in between is not skipped
+		info, err := s.js.StreamInfo(stream)
+		if err != nil {
+			return "", faults.Errorf("getting stream '%s': %w", stream, err)
+		}
+		next := info.State.LastSeq + 1
+		if overlap > 0 {
+			at, err := s.sequenceAt(ctx, stream, since)
+			if err != nil {
+				return "", faults.Errorf("getting the sequence of stream '%s' at %s: %w", stream, since, err)
+			}
+			next = min(next, at)
+		}
+		positions[part] = streamPosition{Created: info.Created, Next: next}
+	}
+	b, err := json.Marshal(positions, json.Deterministic(true))
+	return string(b), faults.Wrap(err)
+}
+
+// sequenceAt returns the sequence of the first message since a time, or the next one if there are none.
+// The server only tells it to a consumer, so it creates a temporary one.
+func (s *Subscriber[K]) sequenceAt(ctx context.Context, stream string, since time.Time) (uint64, error) {
+	consumer, err := s.js.AddConsumer(stream, &nats.ConsumerConfig{
+		DeliverPolicy: nats.DeliverByStartTimePolicy,
+		OptStartTime:  &since,
+		AckPolicy:     nats.AckExplicitPolicy,
+		// if it cannot be deleted
+		InactiveThreshold: time.Minute,
+	})
+	if err != nil {
+		return 0, faults.Wrap(err)
+	}
+	if err := s.js.DeleteConsumer(stream, consumer.Name); err != nil {
+		s.logger.Warn("Failed to delete temporary consumer", "stream", stream, "consumer", consumer.Name, log.Err(err))
+	}
+	return consumer.Delivered.Stream + 1, nil
+}
+
+// CheckPosition reports whether the streams still have all the messages after the position. See [projection.Positioner].
+func (s *Subscriber[K]) CheckPosition(ctx context.Context, position string) error {
+	positions, err := s.parsePosition(position)
+	if err != nil {
+		return err
+	}
+	for part, pos := range positions {
+		if err := s.checkStream(ctx, part, pos); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Subscriber[K]) parsePosition(position string) (map[uint32]streamPosition, error) {
+	all := map[uint32]streamPosition{}
+	if err := json.Unmarshal([]byte(position), &all); err != nil {
+		return nil, faults.Errorf("position '%s' is not of NATS: %w: %w", position, projection.ErrPositionExpired, err)
+	}
+	positions := map[uint32]streamPosition{}
+	for _, part := range s.topic.Partitions {
+		pos, ok := all[part]
+		if !ok || pos.Next == 0 {
+			// it can be of a consumer of the same projection for other partitions
+			return nil, faults.Errorf("position '%s' does not have partition %d: %w", position, part, projection.ErrPositionExpired)
+		}
+		positions[part] = pos
+	}
+	return positions, nil
+}
+
+func (s *Subscriber[K]) checkStream(ctx context.Context, part uint32, pos streamPosition) error {
+	stream, err := snats.ComposeTopic(s.topic.Topic, part)
+	if err != nil {
+		return faults.Wrap(err)
+	}
+	info, err := s.js.StreamInfo(stream)
+	if err != nil {
+		return faults.Errorf("getting stream '%s': %w", stream, err)
+	}
+	if !info.Created.Equal(pos.Created) || info.State.FirstSeq > pos.Next || info.State.LastSeq+1 < pos.Next {
+		return faults.Errorf("sequence %d of stream '%s', created at %s, is not between %d and %d of the one created at %s: %w",
+			pos.Next, stream, pos.Created, info.State.FirstSeq, info.State.LastSeq+1, info.Created, projection.ErrPositionExpired)
+	}
+	return nil
+}
+
 // CanResume reports whether every partition has a durable consumer for the projection
 // and the stream still has all the messages after its position.
 func (s *Subscriber[K]) CanResume(ctx context.Context, projName string) (bool, error) {
@@ -122,7 +226,7 @@ func (s *Subscriber[K]) CanResume(ctx context.Context, projName string) (bool, e
 		if err != nil {
 			return false, faults.Wrap(err)
 		}
-		consumer, err := s.js.ConsumerInfo(stream, name, nats.Context(ctx))
+		consumer, err := s.js.ConsumerInfo(stream, name)
 		if errors.Is(err, nats.ErrConsumerNotFound) {
 			s.logger.Info("Cannot resume without a durable consumer", "stream", stream, "consumer", name)
 			return false, nil
@@ -130,7 +234,7 @@ func (s *Subscriber[K]) CanResume(ctx context.Context, projName string) (bool, e
 		if err != nil {
 			return false, faults.Errorf("getting consumer '%s' of stream '%s': %w", name, stream, err)
 		}
-		info, err := s.js.StreamInfo(stream, nats.Context(ctx))
+		info, err := s.js.StreamInfo(stream)
 		if err != nil {
 			return false, faults.Errorf("getting stream '%s': %w", stream, err)
 		}
@@ -156,11 +260,11 @@ func (s *Subscriber[K]) consumerName(projName string) string {
 	return strings.ReplaceAll(fmt.Sprintf("%s:%s", s.topic.Topic, projName), ".", "_")
 }
 
-// ensureConsumer makes sure that there is a durable consumer. With a start time, its position is replaced.
+// ensureConsumer makes sure that there is a durable consumer. With a start time or sequence, its position is replaced.
 //
 // It is not left to the subscription because a consumer created by the subscription is deleted when it ends,
 // losing the position of the projection.
-func (s *Subscriber[K]) ensureConsumer(stream, name string, startTime *time.Time, ackWait time.Duration) error {
+func (s *Subscriber[K]) ensureConsumer(stream, name string, startTime *time.Time, startSeq uint64, ackWait time.Duration) error {
 	cfg := &nats.ConsumerConfig{
 		Durable:        name,
 		DeliverGroup:   name,
@@ -171,7 +275,11 @@ func (s *Subscriber[K]) ensureConsumer(stream, name string, startTime *time.Time
 		AckWait:        ackWait,
 		MaxAckPending:  1,
 	}
-	if startTime != nil {
+	switch {
+	case startSeq > 0:
+		cfg.DeliverPolicy = nats.DeliverByStartSequencePolicy
+		cfg.OptStartSeq = startSeq
+	case startTime != nil:
 		cfg.DeliverPolicy = nats.DeliverByStartTimePolicy
 		cfg.OptStartTime = startTime
 	}
@@ -181,7 +289,7 @@ func (s *Subscriber[K]) ensureConsumer(stream, name string, startTime *time.Time
 		return faults.Errorf("getting consumer: %w", err)
 	}
 	if err == nil {
-		if startTime == nil {
+		if cfg.DeliverPolicy == nats.DeliverAllPolicy {
 			if info.Config.AckWait == ackWait {
 				return nil
 			}
@@ -214,8 +322,50 @@ func (s *Subscriber[K]) StartConsumer(ctx context.Context, startTime *time.Time,
 		v(&opts)
 	}
 
-	for _, part := range s.topic.Partitions {
+	var positions map[uint32]streamPosition
+	if opts.StartPosition != "" {
+		var err error
+		positions, err = s.parsePosition(opts.StartPosition)
+		if err != nil {
+			return err
+		}
+	}
 
+	// All the positions are set before consuming any message
+	groupName := s.consumerName(projName)
+	for _, part := range s.topic.Partitions {
+		natsTopic, err := snats.ComposeTopic(s.topic.Topic, part)
+		if err != nil {
+			return faults.Wrap(err)
+		}
+		pos, ok := positions[part]
+		if ok {
+			logger.Info("Starting consumer from a sequence", "from", pos.Next, "partition", part)
+		} else if startTime != nil {
+			logger.Info("Starting consumer from start time", "from", *startTime, "partition", part)
+		}
+		if err := s.ensureConsumer(natsTopic, groupName, startTime, pos.Next, opts.AckWait); err != nil {
+			return faults.Errorf("preparing consumer '%s' of stream '%s': %w", groupName, natsTopic, err)
+		}
+		if ok {
+			// checked after, so that no message is removed in between
+			if err := s.checkStream(ctx, part, pos); err != nil {
+				return err
+			}
+		}
+	}
+
+	var subs []*nats.Subscription
+	defer func() {
+		if er == nil {
+			return
+		}
+		// it can be started again
+		for _, sub := range subs {
+			_ = sub.Unsubscribe()
+		}
+	}()
+	for _, part := range s.topic.Partitions {
 		natsTopic, err := snats.ComposeTopic(s.topic.Topic, part)
 		if err != nil {
 			return faults.Wrap(err)
@@ -243,23 +393,16 @@ func (s *Subscriber[K]) StartConsumer(ctx context.Context, startTime *time.Time,
 				return
 			}
 		}
-		groupName := s.consumerName(projName)
-		if startTime != nil {
-			logger.Info("Starting consumer from start time", "from", *startTime, "partition", part)
-		}
-		if err := s.ensureConsumer(natsTopic, groupName, startTime, opts.AckWait); err != nil {
-			return faults.Errorf("preparing consumer '%s' of stream '%s': %w", groupName, natsTopic, err)
-		}
-
 		sub, err := s.js.QueueSubscribe(natsTopic, groupName, callback, nats.Bind(natsTopic, groupName), nats.ManualAck())
 		if err != nil {
 			return faults.Errorf("subscribing to %s: %w", natsTopic, err)
 		}
 
-		s.mu.Lock()
-		s.subscriptions = append(s.subscriptions, sub)
-		s.mu.Unlock()
+		subs = append(subs, sub)
 	}
+	s.mu.Lock()
+	s.subscriptions = append(s.subscriptions, subs...)
+	s.mu.Unlock()
 
 	go func() {
 		<-ctx.Done()

@@ -93,8 +93,7 @@ func TestKafkaProjectionBeforeData(t *testing.T) {
 		Amount: 130,
 	}, balance)
 
-	putsProj := kvStoreProj.Puts()
-	assert.Len(t, putsProj, 1)
+	integration.RequireCaughtUp(t, kvStoreProj, proj.Name(), topic)
 
 	puts := kvStoreSink.Puts()
 	assert.Len(t, puts, 3)
@@ -170,8 +169,7 @@ func TestKafkaProjectionAfterData(t *testing.T) {
 		Amount: 115,
 	}, balance)
 
-	putsProj := kvStoreProj.Puts()
-	assert.Len(t, putsProj, 4)
+	integration.RequireCaughtUp(t, kvStoreProj, proj.Name(), topic)
 
 	puts := kvStoreSink.Puts()
 	assert.Len(t, puts, 4)
