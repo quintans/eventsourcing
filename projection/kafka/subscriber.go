@@ -133,15 +133,46 @@ func (s *Subscriber[K]) Topic() (topic string) {
 	return s.topic
 }
 
-func (s *Subscriber[K]) positions(startTime time.Time) (map[int32]int64, error) {
+// getOffset gets an offset of a partition, waiting for the partition to have a leader.
+// Sarama only retries once, without waiting, which is not enough when the topic was just created or a leader is being elected.
+func (s *Subscriber[K]) getOffset(ctx context.Context, partition int32, at int64) (int64, error) {
+	bo := backoff.NewExponentialBackOff()
+	bo.InitialInterval = 100 * time.Millisecond
+	bo.MaxInterval = time.Second
+	bo.MaxElapsedTime = 10 * time.Second
+
+	var offset int64
+	err := backoff.Retry(func() error {
+		var err error
+		offset, err = s.client.GetOffset(s.topic, partition, at)
+		if err != nil && !isLeaderError(err) {
+			return backoff.Permanent(err)
+		}
+		return err
+	}, backoff.WithContext(bo, ctx))
+	if err != nil {
+		return 0, faults.Wrap(err)
+	}
+
+	return offset, nil
+}
+
+// isLeaderError reports whether the error goes away once the partition has a leader and the brokers know about it.
+func isLeaderError(err error) bool {
+	return errors.Is(err, sarama.ErrNotLeaderForPartition) ||
+		errors.Is(err, sarama.ErrLeaderNotAvailable) ||
+		errors.Is(err, sarama.ErrUnknownTopicOrPartition)
+}
+
+func (s *Subscriber[K]) positions(ctx context.Context, startTime time.Time) (map[int32]int64, error) {
 	bms := map[int32]int64{}
 	for _, p := range s.partitions {
 		// read first, so that a message arriving in between is not skipped
-		end, err := s.client.GetOffset(s.topic, p, sarama.OffsetNewest)
+		end, err := s.getOffset(ctx, p, sarama.OffsetNewest)
 		if err != nil {
 			return nil, faults.Wrap(err)
 		}
-		seq, err := s.client.GetOffset(s.topic, p, startTime.UnixMilli())
+		seq, err := s.getOffset(ctx, p, startTime.UnixMilli())
 		if err != nil {
 			return nil, faults.Wrap(err)
 		}
@@ -158,7 +189,7 @@ func (s *Subscriber[K]) positions(startTime time.Time) (map[int32]int64, error) 
 
 // CanResume reports whether every partition has a committed offset for the projection
 // and the topic still has all the messages after it.
-func (s *Subscriber[K]) CanResume(_ context.Context, projName string) (bool, error) {
+func (s *Subscriber[K]) CanResume(ctx context.Context, projName string) (bool, error) {
 	gID := groupID(projName, s.topic)
 	// it is not closed because that would close the client
 	admin, err := sarama.NewClusterAdminFromClient(s.client)
@@ -178,11 +209,11 @@ func (s *Subscriber[K]) CanResume(_ context.Context, projName string) (bool, err
 		if !errors.Is(block.Err, sarama.ErrNoError) {
 			return false, faults.Errorf("getting offset of consumer group '%s' for partition %d: %w", gID, p, block.Err)
 		}
-		oldest, err := s.client.GetOffset(s.topic, p, sarama.OffsetOldest)
+		oldest, err := s.getOffset(ctx, p, sarama.OffsetOldest)
 		if err != nil {
 			return false, faults.Errorf("getting oldest offset of partition %d: %w", p, err)
 		}
-		newest, err := s.client.GetOffset(s.topic, p, sarama.OffsetNewest)
+		newest, err := s.getOffset(ctx, p, sarama.OffsetNewest)
 		if err != nil {
 			return false, faults.Errorf("getting newest offset of partition %d: %w", p, err)
 		}
@@ -218,7 +249,7 @@ func (s *Subscriber[K]) StartConsumer(ctx context.Context, startTime *time.Time,
 	var subPos map[int32]int64
 	if startTime != nil {
 		var err error
-		subPos, err = s.positions(*startTime)
+		subPos, err = s.positions(ctx, *startTime)
 		if err != nil {
 			return faults.Errorf("getting partition positions '%s': %w", gID, err)
 		}
