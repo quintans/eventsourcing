@@ -61,3 +61,52 @@ func TestConsumerStartup(t *testing.T) {
 		})
 	}
 }
+
+type fakeClient struct {
+	sarama.Client
+	errs  []error
+	calls int
+}
+
+// GetOffset returns the errors, one per call, and then the offset 7
+func (c *fakeClient) GetOffset(string, int32, int64) (int64, error) {
+	c.calls++
+	if c.calls <= len(c.errs) {
+		return -1, c.errs[c.calls-1]
+	}
+	return 7, nil
+}
+
+func TestPositionsWaitsForLeader(t *testing.T) {
+	client := &fakeClient{errs: []error{
+		sarama.ErrUnknownTopicOrPartition,
+		sarama.ErrLeaderNotAvailable,
+		sarama.ErrNotLeaderForPartition,
+	}}
+	sub := &Subscriber[ulid.ULID]{client: client, topic: "accounts", partitions: []int32{0}}
+
+	pos, err := sub.positions(t.Context(), time.Now())
+	require.NoError(t, err)
+	require.Equal(t, map[int32]int64{0: 7}, pos)
+	require.Equal(t, 5, client.calls)
+}
+
+func TestPositionsFailsOnOtherErrors(t *testing.T) {
+	client := &fakeClient{errs: []error{sarama.ErrTopicAuthorizationFailed}}
+	sub := &Subscriber[ulid.ULID]{client: client, topic: "accounts", partitions: []int32{0}}
+
+	_, err := sub.positions(t.Context(), time.Now())
+	require.ErrorIs(t, err, sarama.ErrTopicAuthorizationFailed)
+	require.Equal(t, 1, client.calls)
+}
+
+func TestPositionsStopsWaitingWhenCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	client := &fakeClient{errs: []error{sarama.ErrLeaderNotAvailable, sarama.ErrLeaderNotAvailable}}
+	sub := &Subscriber[ulid.ULID]{client: client, topic: "accounts", partitions: []int32{0}}
+
+	_, err := sub.positions(ctx, time.Now())
+	require.Error(t, err)
+	require.Less(t, client.calls, 3)
+}
