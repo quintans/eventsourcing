@@ -28,6 +28,8 @@ type UpdateOption func(*updateOptions)
 //
 // Use a key that is the same in every attempt and unique to the change. To handle an event, combine the name of
 // the process with the ID of the event, eg: "shipping/"+event.ID. Reusing a key for another change silently skips it.
+// An event that is replaced by a migration is delivered again with another ID. If that can happen, use what the change
+// is for instead, eg: "shipping/"+orderID+"/request".
 // The key is not changed by Forget, so it must not have personal data.
 //
 // Simultaneous calls can still return ErrConcurrentModification. Try again with the same key.
