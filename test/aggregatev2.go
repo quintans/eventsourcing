@@ -64,55 +64,27 @@ func (e *OwnerUpdatedV2) GetKind() eventsourcing.Kind {
 }
 
 func NewJSONCodecWithUpcaster() *jsoncodec.Codec[ids.AggID] {
-	c := jsoncodec.New[ids.AggID]()
-	c.RegisterFactory(KindAccount, func(id ids.AggID) eventsourcing.Kinder {
-		return DehydratedAccount(id)
-	})
-	c.RegisterUpcaster(KindAccount, func(t eventsourcing.Kinder) (eventsourcing.Kinder, error) {
-		acc := t.(*Account)
-		acc2 := DehydratedAccountV2(acc.GetID())
-		acc2.status = acc.status
-		acc2.balance = acc.balance
-		owner, err := toNameVO(acc.owner)
-		if err != nil {
-			return nil, faults.Errorf("failed to convert owner '%s': %w", acc.owner, err)
-		}
-		acc2.owner = owner
-		return acc2, nil
-	})
-	c.RegisterFactory(KindAccountV2, func(id ids.AggID) eventsourcing.Kinder {
-		return DehydratedAccountV2(id)
-	})
-
-	c.RegisterFactory(KindAccountCreated, func(_ ids.AggID) eventsourcing.Kinder {
-		return &AccountCreated{}
-	})
-	c.RegisterUpcaster(KindAccountCreated, func(t eventsourcing.Kinder) (eventsourcing.Kinder, error) {
-		created := t.(*AccountCreated)
-		return migrateAccountCreated(created)
-	})
-	c.RegisterFactory(KindAccountCreatedV2, func(_ ids.AggID) eventsourcing.Kinder {
-		return &AccountCreatedV2{}
-	})
-
-	c.RegisterFactory(KindMoneyDeposited, func(_ ids.AggID) eventsourcing.Kinder {
-		return &MoneyDeposited{}
-	})
-	c.RegisterFactory(KindMoneyWithdrawn, func(_ ids.AggID) eventsourcing.Kinder {
-		return &MoneyWithdrawn{}
-	})
-
-	c.RegisterFactory(KindOwnerUpdated, func(_ ids.AggID) eventsourcing.Kinder {
-		return &OwnerUpdated{}
-	})
-	c.RegisterUpcaster(KindOwnerUpdated, func(t eventsourcing.Kinder) (eventsourcing.Kinder, error) {
-		created := t.(*OwnerUpdated)
-		return migrateOwnerUpdated(created)
-	})
-	c.RegisterFactory(KindOwnerUpdatedV2, func(_ ids.AggID) eventsourcing.Kinder {
-		return &OwnerUpdatedV2{}
-	})
+	// the old kinds are still needed to decode what was saved with them
+	c := NewJSONCodec()
+	c.RegisterAggregate(DehydratedAccountV2)
+	c.RegisterEvent[*AccountCreatedV2]()
+	c.RegisterEvent[*OwnerUpdatedV2]()
+	c.Upcast(migrateAccount)
+	c.Upcast(migrateAccountCreated)
+	c.Upcast(migrateOwnerUpdated)
 	return c
+}
+
+func migrateAccount(old *Account) (*AccountV2, error) {
+	owner, err := toNameVO(old.owner)
+	if err != nil {
+		return nil, faults.Errorf("failed to convert owner '%s': %w", old.owner, err)
+	}
+	acc := DehydratedAccountV2(old.GetID())
+	acc.status = old.status
+	acc.balance = old.balance
+	acc.owner = owner
+	return acc, nil
 }
 
 func NewAccountV2(owner NameVO, money int64) (*AccountV2, error) {
