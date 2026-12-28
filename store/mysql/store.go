@@ -24,12 +24,18 @@ const (
 	uniqueViolation = 1062
 	duplicateColumn = 1060
 	duplicateIndex  = 1061
+	deadlock        = 1213
 )
 
 // alreadyExists reports whether the column or index being created exists.
 func alreadyExists(err error) bool {
 	var me *mysql.MySQLError
 	return errors.As(err, &me) && (me.Number == duplicateColumn || me.Number == duplicateIndex)
+}
+
+func isDeadlock(err error) bool {
+	var me *mysql.MySQLError
+	return errors.As(err, &me) && me.Number == deadlock
 }
 
 func isDup(err error) bool {
@@ -270,18 +276,34 @@ func (r *EsRepository[K, PK]) createSchema(dbx *sqlx.DB) error {
 		}
 	}
 
-	return r.WithTx(context.Background(), func(ctx context.Context, s store.Session) error {
-		for _, sql := range sqls {
-			_, err := s.ExecContext(ctx, sql)
-			if alreadyExists(err) {
-				// another instance, starting at the same time, was faster
-				continue
-			}
-			if err != nil {
-				return faults.Errorf("failed to execute %s: %w", sql, err)
-			}
+	for _, sql := range sqls {
+		if err := execSchema(dbx, sql); err != nil {
+			return faults.Errorf("failed to execute %s: %w", sql, err)
 		}
+	}
 
-		return nil
-	})
+	return nil
+}
+
+// execSchema executes a statement that changes the schema. There is no transaction because MySQL commits each one.
+//
+// When several instances start at the same time, the same statement can be running in another one.
+// MySQL 8 ends some of them with a deadlock error, without having changed anything, so they are executed again.
+func execSchema(dbx *sqlx.DB, sql string) error {
+	return retry.Do(
+		func() error {
+			_, err := dbx.Exec(sql)
+			if alreadyExists(err) {
+				// another instance was faster
+				return nil
+			}
+			return err
+		},
+		retry.RetryIf(isDeadlock),
+		retry.Attempts(20),
+		retry.Delay(20*time.Millisecond),
+		retry.MaxJitter(100*time.Millisecond),
+		retry.MaxDelay(time.Second),
+		retry.LastErrorOnly(true),
+	)
 }

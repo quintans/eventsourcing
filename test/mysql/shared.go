@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	_ "github.com/golang-migrate/migrate/v4/source/file"
@@ -21,6 +23,24 @@ func (c DBConfig) URL() string {
 	return fmt.Sprintf("%s:%s@(%s:%d)/%s?parseTime=true", c.Username, c.Password, c.Host, c.Port, c.Database)
 }
 
+// defaultImage is the server of the tests. Set MYSQL_TEST_IMAGE to use another, eg: mysql:8.4
+const defaultImage = "mariadb:10.2"
+
+func image() string {
+	if img := os.Getenv("MYSQL_TEST_IMAGE"); img != "" {
+		return img
+	}
+	return defaultImage
+}
+
+// Flavour is the one that a feed needs for the server of the tests.
+func Flavour() string {
+	if strings.HasPrefix(image(), "mysql:") {
+		return "mysql"
+	}
+	return "mariadb"
+}
+
 func Setup() DBConfig {
 	dbConfig := DBConfig{
 		mysql.DBConfig{
@@ -34,15 +54,24 @@ func Setup() DBConfig {
 
 	tcpPort := strconv.Itoa(dbConfig.Port)
 
+	// the tests do not close all their connections
+	cmd := []string{"--log-bin", "--binlog-format=ROW", "--max-connections=1000"}
+	var ready wait.Strategy = wait.ForListeningPort(tcpPort)
+	if Flavour() == "mysql" {
+		cmd = append(cmd, "--server-id=1")
+		// it starts a temporary server first, that does not listen on the port
+		ready = wait.ForLog("port: 3306  MySQL Community Server").WithStartupTimeout(2 * time.Minute)
+	}
+
 	req := testcontainers.ContainerRequest{
-		Image:        "mariadb:10.2",
+		Image:        image(),
 		ExposedPorts: []string{tcpPort + "/tcp"},
 		Env: map[string]string{
 			"MYSQL_ROOT_PASSWORD": dbConfig.Password,
 			"MYSQL_DATABASE":      dbConfig.Database,
 		},
-		Cmd:        []string{"--log-bin", "--binlog-format=ROW"},
-		WaitingFor: wait.ForListeningPort(tcpPort),
+		Cmd:        cmd,
+		WaitingFor: ready,
 	}
 	time.Sleep(3 * time.Second)
 	ctx := context.Background()

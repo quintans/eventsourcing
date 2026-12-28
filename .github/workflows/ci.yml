@@ -36,7 +36,7 @@ jobs:
         run: go vet -tags "unit pg mysql mongo redis consul integration" ./...
 
   test:
-    name: test (${{ matrix.suite }})
+    name: test (${{ matrix.suite }}${{ matrix.mysql_image && format(', {0}', matrix.mysql_image) }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -45,10 +45,18 @@ jobs:
       matrix:
         # The build tags of the tests. The suites start what they need in Docker.
         suite: [unit, pg, mysql, mongo, redis, consul, integration]
+        # empty is the default of the mysql suite, which is MariaDB
+        mysql_image: [""]
+        include:
+          # a different image, so that it is another job instead of a change to the mysql one
+          - suite: mysql
+            mysql_image: mysql:8.4
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: go test
+        env:
+          MYSQL_TEST_IMAGE: ${{ matrix.mysql_image }}
         run: go test -tags ${{ matrix.suite }} -race -count=1 -timeout 12m ./...

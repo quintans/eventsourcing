@@ -26,6 +26,14 @@ tasks:
       - echo "Running mysql integration tests..."
       - go test -tags mysql -race -count=1 -v ./...
 
+  test-mysql8:
+    desc: Run mysql tests on MySQL 8.4, instead of MariaDB
+    env:
+      MYSQL_TEST_IMAGE: mysql:8.4
+    cmds:
+      - echo "Running mysql integration tests on MySQL 8.4..."
+      - go test -tags mysql -race -count=1 -v ./...
+
   test-mongo:
     desc: Run mongo tests
     cmds:
@@ -65,6 +73,7 @@ tasks:
       - test-consul
       - test-pg
       - test-mysql
+      - test-mysql8
       - test-mongo
       - test-integration
 

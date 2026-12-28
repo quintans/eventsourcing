@@ -168,7 +168,7 @@ func feeding(ctx context.Context, dbConfig mysql.DBConfig, slots []slot, data *t
 	var wg sync.WaitGroup
 	for _, v := range slots {
 		mockSink := test.NewMockSink(data, partitions, v.low, v.high)
-		listener, err := mysql.NewFeed(logger, dbConfig, mockSink, mysql.WithFeedEventsTable[ids.AggID](coll))
+		listener, err := mysql.NewFeed(logger, dbConfig, mockSink, mysql.WithFeedEventsTable[ids.AggID](coll), mysql.WithFlavour[ids.AggID](Flavour()))
 		if err != nil {
 			panic(err)
 		}

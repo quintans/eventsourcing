@@ -53,6 +53,7 @@ func TestFeedWithFilter(t *testing.T) {
 		},
 		test.NewMockSink(data, 1, 1, 1),
 		mysql.WithFeedEventsTable[ids.AggID](eventsTable),
+		mysql.WithFlavour[ids.AggID](Flavour()),
 		mysql.WithFilter[ids.AggID](&filter),
 	)
 	require.NoError(t, err)
@@ -65,7 +66,8 @@ func TestFeedWithFilter(t *testing.T) {
 
 	// 12 accounts with 2 events each, for two tenants, and an aggregate of another kind
 	for i := range 12 {
-		acc, err := test.NewAccount("Paulo", 100)
+		// both tenants have accounts in both splits
+		acc, err := test.NewAccountInSplit("Paulo", 100, uint32(i/2%2)+1, 2)
 		require.NoError(t, err)
 		require.NoError(t, acc.Deposit(int64(i)))
 		tenant := []string{"acme", "globex"}[i%2]
