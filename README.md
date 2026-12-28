@@ -417,6 +417,8 @@ _ = es.MigrateInPlaceCopyReplace(ctx,
 )
 ```
 
+The new events keep the discriminators and the metadata of the old ones if the handler starts from `DefaultEventMigration`, as above. All the [discriminator](#discriminators) keys of the events table must be declared in the repository that runs the migration.
+
 A migration is safe to run while the service is running. If an aggregate changes during its migration, it is migrated again with its new events.
 
 ### Consistent Projections
@@ -799,6 +801,7 @@ Breaking changes in the latest revision:
 - **`EsRepository` has a new method, `HasIdempotencyKey`**, and `EventStorer.Update` accepts options. Custom repositories also have to save `EventRecord.IdempotencyKey` and `Snapshot.StateVersion`, and to delete a snapshot when the function given to `Forget` returns `ErrDiscardSnapshot`.
 - **The events table has a new `metadata` column**, `JSONB` in PostgreSQL and `JSON` in MySQL, added when the store is created. Custom repositories have to save `EventRecord.Metadata`, and custom sink codecs have to include `Event.Metadata`.
 - **A snapshot that cannot be loaded no longer fails `Retrieve` and `Update`.** The error goes to `EsSnapshotErrorHandler`.
+- **A migration keeps the discriminators of the events**, instead of replacing them with the ones of the context or of the repository. The SQL stores refuse to migrate a table with discriminators that were not declared. See [below](#repairing-the-discriminators-lost-in-a-migration) to repair events migrated by an older release.
 - `jsoncodec` no longer changes the global jsoniter configuration.
 - **The PostgreSQL feed forwards the stored events when its replication slot is missing**, including all the existing events on its first run. It needs PostgreSQL 12 or later and select permission on the events table. Its resume tokens now include an event ID. Tokens saved by older releases are accepted, but if the slot is missing all the events are forwarded again. An older release cannot read the new tokens.
 
@@ -826,3 +829,32 @@ db.events.createIndex(
   { name: "unique_idempotency_key", unique: true, partialFilterExpression: { idempotency_key: { $exists: true } } }
 )
 ```
+
+### Repairing the discriminators lost in a migration
+
+In older releases, the events created by `MigrateInPlaceCopyReplace` did not have the discriminators of the ones they replaced. In SQL they had the ones of the context or of the repository that ran the migration, and in MongoDB the ones of the repository. An aggregate could no longer be found by its tenant, or could be found by another.
+
+The replaced events are still in the table, so the values can be recovered. This is for the key `tenant`, when all the events of an aggregate have the same value, which is the normal case. If a migration was meant to change the discriminator, don't run it. Make a backup, stop the writes and repeat it for each key.
+
+```sql
+-- PostgreSQL. Replace 'events' and 'snapshots' with the names of the tables
+UPDATE events e SET disc_tenant = o.disc_tenant
+FROM (
+	SELECT aggregate_id, MAX(disc_tenant) AS disc_tenant FROM events
+	WHERE migration > 0 AND migrated = false AND kind <> 'Invalidated' GROUP BY aggregate_id
+) o
+WHERE e.aggregate_id = o.aggregate_id AND e.migration = 0;
+
+-- MySQL
+UPDATE events e JOIN (
+	SELECT aggregate_id, MAX(disc_tenant) AS disc_tenant FROM events
+	WHERE migration > 0 AND migrated = false AND kind <> 'Invalidated' GROUP BY aggregate_id
+) o ON e.aggregate_id = o.aggregate_id
+SET e.disc_tenant = o.disc_tenant
+WHERE e.migration = 0;
+
+-- both, if there are snapshots. They are created again
+DELETE FROM snapshots WHERE aggregate_id IN (SELECT aggregate_id FROM events WHERE migration > 0);
+```
+
+The events that were already forwarded are not corrected. Rebuild the projections that select events by discriminator.

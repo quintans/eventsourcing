@@ -344,3 +344,30 @@ func TestKVStore(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "2", v)
 }
+
+func TestMigrationKeepsTheDiscriminators(t *testing.T) {
+	t.Parallel()
+
+	r, err := mysql.NewStoreWithURL(
+		dbConfig.URL(),
+		mysql.WithEventsTable[ids.AggID](test.RandStr("events")),
+		mysql.WithSnapshotsTable[ids.AggID](test.RandStr("snapshots")),
+		mysql.WithDiscriminatorKeys[ids.AggID](tenantKey),
+	)
+	require.NoError(t, err)
+	storetests.RunMigrationDiscriminators(t, r)
+}
+
+// A key that was not declared is not read, so the migration would lose it.
+func TestMigrationNeedsAllTheDiscriminatorKeys(t *testing.T) {
+	t.Parallel()
+
+	eventsTable := mysql.WithEventsTable[ids.AggID](test.RandStr("events"))
+	_, err := mysql.NewStoreWithURL(dbConfig.URL(), eventsTable, mysql.WithDiscriminatorKeys[ids.AggID](tenantKey))
+	require.NoError(t, err)
+	r, err := mysql.NewStoreWithURL(dbConfig.URL(), eventsTable)
+	require.NoError(t, err)
+
+	err = r.MigrateInPlaceCopyReplace(t.Context(), 1, 0, nil, nil, nil, test.KindAccount, test.KindAccount, test.KindAccountCreated)
+	require.ErrorContains(t, err, "'tenant' must be declared")
+}

@@ -213,3 +213,8 @@ func TestConcurrentUse(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 110+saved, acc.Balance())
 }
+
+func TestMigrationKeepsTheDiscriminators(t *testing.T) {
+	repo := memory.NewStore[ids.AggID](memory.WithSnapshots(), memory.WithDiscriminatorKeys(storetests.TenantKey))
+	storetests.RunMigrationDiscriminators(t, repo)
+}

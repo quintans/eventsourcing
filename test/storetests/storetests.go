@@ -526,3 +526,102 @@ func RunFilters(t *testing.T, r Repository) {
 		require.ErrorIs(t, err, eventsourcing.ErrUnknownAggregateID)
 	})
 }
+
+// RunMigrationDiscriminators tests that a migration keeps the discriminators of the events.
+// The repository must be empty, have snapshots enabled and TenantKey declared.
+func RunMigrationDiscriminators(t *testing.T, r Repository) {
+	t.Helper()
+
+	es, err := eventsourcing.NewEventStore[*test.Account](r, test.NewJSONCodec())
+	require.NoError(t, err)
+	codec := test.NewJSONCodecWithUpcaster()
+	esV2, err := eventsourcing.NewEventStore[*test.AccountV2](r, codec)
+	require.NoError(t, err)
+
+	create := func(ctx context.Context) ids.AggID {
+		t.Helper()
+		acc, err := test.NewAccount("Paulo Pereira", 100)
+		require.NoError(t, err)
+		require.NoError(t, acc.Deposit(10))
+		require.NoError(t, es.Create(ctx, acc))
+		return acc.GetID()
+	}
+	// change is called with every event, to change what replaces it
+	migrate := func(ctx context.Context, change func(*eventsourcing.EventMigration)) {
+		t.Helper()
+		err := esV2.MigrateInPlaceCopyReplace(ctx, 1, 2,
+			func(events []*eventsourcing.Event[ids.AggID]) ([]*eventsourcing.EventMigration, error) {
+				var out []*eventsourcing.EventMigration
+				for _, e := range events {
+					m := eventsourcing.DefaultEventMigration(e)
+					if e.Kind == test.KindAccountCreated {
+						var err error
+						m, err = test.MigrateAccountCreated(e, codec)
+						if err != nil {
+							return nil, err
+						}
+					}
+					change(m)
+					out = append(out, m)
+				}
+				return out, nil
+			},
+			test.KindAccountV2, test.KindAccount, []eventsourcing.Kind{test.KindAccountCreated},
+		)
+		require.NoError(t, err)
+	}
+	requireDiscriminator := func(id ids.AggID, want eventsourcing.Discriminator) {
+		t.Helper()
+		events, err := r.GetAggregateEvents(t.Context(), id, -1)
+		require.NoError(t, err)
+		require.Len(t, events, 2)
+		for _, e := range events {
+			require.True(t, e.Migrated)
+			require.Equal(t, want, e.Discriminator)
+		}
+
+		ctx := eventsourcing.SetCtxDiscriminator(t.Context(), want)
+		snap, err := r.GetSnapshot(ctx, id)
+		require.NoError(t, err)
+		require.NotEmpty(t, snap.Body, "the snapshot must be found with the same discriminator")
+		acc, err := esV2.Retrieve(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, int64(110), acc.Balance())
+	}
+	keep := func(*eventsourcing.EventMigration) {}
+
+	t.Run("a migration keeps the discriminators", func(t *testing.T) {
+		acme, globex := create(withTenant(t.Context(), "acme")), create(withTenant(t.Context(), "globex"))
+		none := create(t.Context())
+
+		// the one in the context is of who runs the migration
+		migrate(withTenant(t.Context(), "admin"), keep)
+
+		requireDiscriminator(acme, eventsourcing.Discriminator{TenantKey: "acme"})
+		requireDiscriminator(globex, eventsourcing.Discriminator{TenantKey: "globex"})
+		requireDiscriminator(none, eventsourcing.Discriminator{})
+		_, err := esV2.Retrieve(withTenant(t.Context(), "globex"), acme)
+		require.ErrorIs(t, err, eventsourcing.ErrUnknownAggregateID)
+
+		// they are also selected in a replay
+		filter := store.Filter{}
+		filter.Discriminator.Add(TenantKey, "acme")
+		events, err := r.GetEvents(t.Context(), eventid.Zero, future(), 0, filter)
+		require.NoError(t, err)
+		require.Len(t, events, 2)
+	})
+
+	t.Run("a migration can change the discriminators", func(t *testing.T) {
+		id := create(withTenant(t.Context(), "old"))
+		migrate(t.Context(), func(m *eventsourcing.EventMigration) {
+			m.Discriminator = eventsourcing.Discriminator{TenantKey: "new"}
+		})
+		requireDiscriminator(id, eventsourcing.Discriminator{TenantKey: "new"})
+	})
+
+	t.Run("without a discriminator it uses the one of the context", func(t *testing.T) {
+		id := create(t.Context())
+		migrate(withTenant(t.Context(), "acme"), func(m *eventsourcing.EventMigration) { m.Discriminator = nil })
+		requireDiscriminator(id, eventsourcing.Discriminator{TenantKey: "acme"})
+	})
+}

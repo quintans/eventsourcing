@@ -238,6 +238,19 @@ func DiscriminatorMerge(
 	return filterOut(allowedKeys, disc)
 }
 
+// MigrationDiscriminator returns the discriminator of an event created by a migration: the one given by
+// the migration handler or, if it is nil, the fallback. Only the allowed keys are used.
+func MigrationDiscriminator(
+	mig *eventsourcing.EventMigration,
+	fallback eventsourcing.Discriminator,
+	allowedKeys map[string]struct{},
+) eventsourcing.Discriminator {
+	if mig.Discriminator == nil {
+		return fallback
+	}
+	return filterOut(allowedKeys, mig.Discriminator)
+}
+
 func filterOut(allowedKeys map[string]struct{}, m eventsourcing.Discriminator) eventsourcing.Discriminator {
 	if len(allowedKeys) == 0 {
 		return eventsourcing.Discriminator{}

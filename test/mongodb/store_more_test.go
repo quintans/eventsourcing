@@ -394,3 +394,48 @@ func TestStoresCreatingTheSameSchemaAtTheSameTime(t *testing.T) {
 	require.NoError(t, stale.Deposit(1))
 	require.ErrorIs(t, es.Create(ctx, stale), eventsourcing.ErrConcurrentModification)
 }
+
+func TestMigrationKeepsTheDiscriminators(t *testing.T) {
+	t.Parallel()
+
+	r, err := mongodb.NewStoreWithURI(
+		t.Context(),
+		dbConfig.URL(),
+		dbConfig.Database,
+		mongodb.WithEventsCollection[ids.AggID](test.RandStr("events")),
+		mongodb.WithSnapshotsCollection[ids.AggID](test.RandStr("snapshots")),
+		mongodb.WithDiscriminatorKeys[ids.AggID](tenantKey),
+	)
+	require.NoError(t, err)
+	storetests.RunMigrationDiscriminators(t, r)
+}
+
+// The keys of the events are read even if they were not declared, so the migration must keep them.
+func TestMigrationKeepsTheUndeclaredDiscriminators(t *testing.T) {
+	t.Parallel()
+
+	events := mongodb.WithEventsCollection[ids.AggID](test.RandStr("events"))
+	declared, err := mongodb.NewStoreWithURI(t.Context(), dbConfig.URL(), dbConfig.Database, events, mongodb.WithDiscriminatorKeys[ids.AggID](tenantKey))
+	require.NoError(t, err)
+	es, err := eventsourcing.NewEventStore[*test.Account](declared, test.NewJSONCodec())
+	require.NoError(t, err)
+	acc, err := test.NewAccount("Paulo", 100)
+	require.NoError(t, err)
+	require.NoError(t, es.Create(withTenant(t.Context(), "acme"), acc))
+
+	r, err := mongodb.NewStoreWithURI(t.Context(), dbConfig.URL(), dbConfig.Database, events)
+	require.NoError(t, err)
+	err = r.MigrateInPlaceCopyReplace(t.Context(), 1, 0, nil, nil,
+		func(events []*eventsourcing.Event[ids.AggID]) ([]*eventsourcing.EventMigration, error) {
+			m := eventsourcing.DefaultEventMigration(events[0])
+			m.Kind = "Renamed"
+			return []*eventsourcing.EventMigration{m}, nil
+		},
+		test.KindAccount, test.KindAccount, test.KindAccountCreated,
+	)
+	require.NoError(t, err)
+
+	got, err := declared.GetAggregateEvents(withTenant(t.Context(), "acme"), acc.GetID(), -1)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+}
