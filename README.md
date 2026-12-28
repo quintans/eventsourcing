@@ -218,7 +218,7 @@ Snapshots use the memento pattern to capture the state of an aggregate, so that 
 
 They are enabled by giving the repository a snapshots table (`WithSnapshotsTable`, `WithSnapshotsCollection` in MongoDB) and the event store a threshold (`eventsourcing.EsSnapshotThreshold`). A snapshot is saved when the events applied since the last one reach the threshold.
 
-Snapshots improve the retrieval of aggregates but don't affect consistency. A failed snapshot save is acceptable, since the aggregate is still loaded from its events.
+Snapshots improve the retrieval of aggregates but don't affect consistency. A failed snapshot save is acceptable, since the aggregate is still loaded from its events. `Create` and `Update` don't return its error. It is logged, or passed to the function set with `eventsourcing.EsSnapshotErrorHandler`, and the next change tries again.
 
 ### Discriminators
 
@@ -691,6 +691,8 @@ With [Task](https://taskfile.dev): `task test`, `task test-pg`, `task test-mysql
 
 Breaking changes in the latest revision:
 
+- **`Aggregater` has a new method, `PendingEvents`.** Aggregates that embed `RootAggregate` already have it. The pending events are cleared only after they are saved, so a failed `Create` can be retried with the same aggregate.
+- **`Create` and `Update` no longer return an error when only the snapshot fails.** Use `EsSnapshotErrorHandler` to receive it.
 - **Split IDs are 1-based everywhere.** Stores used 0-based IDs. Callers of `GetEvents` with `SplitIDs` must add 1.
 - **Migrated events are saved under the target aggregate kind**, not the original one. A migration handler that returns events of the kinds being migrated now gets an error.
 - **A discriminator key must be declared** with `WithDiscriminatorKeys` to be saved or filtered on, including by a poller.

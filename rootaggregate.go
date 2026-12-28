@@ -3,6 +3,7 @@ package eventsourcing
 import (
 	"errors"
 	"reflect"
+	"slices"
 
 	"github.com/quintans/faults"
 )
@@ -49,6 +50,11 @@ func (a *RootAggregate[K]) GetID() K {
 	return a._id
 }
 
+// PendingEvents returns the events that were applied but not saved yet, without clearing them.
+func (a *RootAggregate[K]) PendingEvents() []Eventer {
+	return a._registry.PendingEvents()
+}
+
 func (a *RootAggregate[K]) PopEvents() []Eventer {
 	return a._registry.PopEvents()
 }
@@ -89,6 +95,12 @@ func NewRegistry() *Registry {
 	}
 }
 
+// PendingEvents returns a copy of the events that were applied but not saved yet, without clearing them.
+func (a *Registry) PendingEvents() []Eventer {
+	return slices.Clone(a.events)
+}
+
+// PopEvents returns the pending events and clears them.
 func (a *Registry) PopEvents() []Eventer {
 	evs := a.events
 	a.events = nil
