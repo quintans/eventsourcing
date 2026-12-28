@@ -17,6 +17,7 @@ import (
 	"github.com/quintans/eventsourcing/store"
 	"github.com/quintans/eventsourcing/store/postgresql"
 	"github.com/quintans/eventsourcing/test"
+	"github.com/quintans/eventsourcing/test/storetests"
 	"github.com/quintans/eventsourcing/util"
 	"github.com/quintans/eventsourcing/util/ids"
 )
@@ -91,117 +92,14 @@ func TestGetEventsFilters(t *testing.T) {
 		postgresql.WithDiscriminatorKeys[ids.AggID](tenantKey),
 	)
 	require.NoError(t, err)
-	es, err := eventsourcing.NewEventStore[*test.Account](r, test.NewJSONCodec())
-	require.NoError(t, err)
-	esV2, err := eventsourcing.NewEventStore[*test.AccountV2](r, test.NewJSONCodecWithUpcaster())
-	require.NoError(t, err)
 
-	// 8 accounts with 2 events each, for two tenants
-	byTenant := map[string]int{}
-	for i := range 8 {
-		tenant := []string{"acme", "globex"}[i%2]
-		acc, err := test.NewAccount("Paulo", 100)
-		require.NoError(t, err)
-		require.NoError(t, acc.Deposit(int64(i)))
-		require.NoError(t, es.Create(withTenant(ctx, tenant), acc))
-		byTenant[tenant] += 2
-	}
-	// and one aggregate of another kind
-	name, err := test.NewName("Paulo", "Pereira")
-	require.NoError(t, err)
-	v2, err := test.NewAccountV2(name, 100)
-	require.NoError(t, err)
-	require.NoError(t, esV2.Create(withTenant(ctx, "acme"), v2))
-	byTenant["acme"]++
-	const total = 17
+	storetests.RunFilters(t, r)
 
-	get := func(after, until eventid.EventID, limit int, filter store.Filter) []*eventsourcing.Event[ids.AggID] {
-		t.Helper()
-		events, err := r.GetEvents(ctx, after, until, limit, filter)
-		require.NoError(t, err)
-		return events
-	}
-
-	all := get(eventid.Zero, future(), 0, store.Filter{})
-	require.Len(t, all, total)
-	for k := 1; k < len(all); k++ {
-		require.Negative(t, all[k-1].ID.Compare(all[k].ID), "events must come ordered by ID")
-	}
-	for _, e := range all {
-		require.Equal(t, uint32(util.HashToInt(e.AggregateID.String())), e.AggregateIDHash)
-	}
-
-	t.Run("range and limit", func(t *testing.T) {
-		// after is exclusive, until is inclusive
-		page := get(all[2].ID, all[6].ID, 0, store.Filter{})
-		require.Equal(t, eventIDs(all[3:7]), eventIDs(page))
-
-		page = get(eventid.Zero, future(), 5, store.Filter{})
-		require.Equal(t, eventIDs(all[:5]), eventIDs(page))
-
-		require.Empty(t, get(all[total-1].ID, future(), 0, store.Filter{}))
-	})
-
-	t.Run("aggregate kinds", func(t *testing.T) {
-		require.Len(t, get(eventid.Zero, future(), 0, store.Filter{AggregateKinds: []eventsourcing.Kind{test.KindAccount}}), total-1)
-		require.Len(t, get(eventid.Zero, future(), 0, store.Filter{AggregateKinds: []eventsourcing.Kind{test.KindAccountV2}}), 1)
-		require.Len(t, get(eventid.Zero, future(), 0, store.Filter{AggregateKinds: []eventsourcing.Kind{test.KindAccount, test.KindAccountV2}}), total)
-		require.Empty(t, get(eventid.Zero, future(), 0, store.Filter{AggregateKinds: []eventsourcing.Kind{"Other"}}))
-	})
-
-	t.Run("discriminators", func(t *testing.T) {
-		filter := store.Filter{}
-		filter.Discriminator.Add(tenantKey, "acme")
-		require.Len(t, get(eventid.Zero, future(), 0, filter), byTenant["acme"])
-
-		filter.Discriminator.Add(tenantKey, "globex")
-		require.Len(t, get(eventid.Zero, future(), 0, filter), total)
-
-		// the discriminator of the context narrows what is returned, and the events carry it
-		events, err := r.GetEvents(withTenant(ctx, "globex"), eventid.Zero, future(), 0, store.Filter{})
-		require.NoError(t, err)
-		require.Len(t, events, byTenant["globex"])
-		for _, e := range events {
-			require.Equal(t, eventsourcing.Discriminator{tenantKey: "globex"}, e.Discriminator)
-		}
-
-		// a key is part of the query, so it cannot be anything
-		bad := store.Filter{}
-		bad.Discriminator.Add("tenant = '' OR 1=1 --", "x")
-		_, err = r.GetEvents(ctx, eventid.Zero, future(), 0, bad)
-		require.Error(t, err)
-	})
-
-	t.Run("splits", func(t *testing.T) {
-		const splits = 3
-		seen := map[string]bool{}
-		for split := uint32(1); split <= splits; split++ {
-			events := get(eventid.Zero, future(), 0, store.Filter{Splits: splits, SplitIDs: []uint32{split}})
-			for _, e := range events {
-				require.Equal(t, split, util.CalcPartition(e.AggregateIDHash, splits), "event in the wrong split")
-				require.False(t, seen[e.ID.String()], "event in two splits")
-				seen[e.ID.String()] = true
-			}
-		}
-		require.Len(t, seen, total, "the splits together must have every event")
-
-		// several splits, all the splits, and none
-		two := get(eventid.Zero, future(), 0, store.Filter{Splits: splits, SplitIDs: []uint32{1, 3}})
-		for _, e := range two {
-			require.NotEqual(t, uint32(2), util.CalcPartition(e.AggregateIDHash, splits))
-		}
-		require.Len(t, get(eventid.Zero, future(), 0, store.Filter{Splits: splits, SplitIDs: []uint32{1, 2, 3}}), total)
-		require.Empty(t, get(eventid.Zero, future(), 0, store.Filter{Splits: splits}))
-	})
-
-	t.Run("aggregates keep their discriminator", func(t *testing.T) {
-		// an aggregate is only found with the discriminator it was saved with
-		first := all[0]
-		_, err := es.Retrieve(withTenant(ctx, "acme"), first.AggregateID)
-		require.NoError(t, err)
-		_, err = es.Retrieve(withTenant(ctx, "globex"), first.AggregateID)
-		require.ErrorIs(t, err, eventsourcing.ErrUnknownAggregateID)
-	})
+	// a key is part of the query, so it cannot be anything
+	bad := store.Filter{}
+	bad.Discriminator.Add("tenant = '' OR 1=1 --", "x")
+	_, err = r.GetEvents(ctx, eventid.Zero, future(), 0, bad)
+	require.Error(t, err)
 }
 
 func TestRepositoryDiscriminator(t *testing.T) {
