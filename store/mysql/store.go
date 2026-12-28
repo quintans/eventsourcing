@@ -206,6 +206,14 @@ func (r *EsRepository[K, PK]) createSchema(dbx *sqlx.DB) error {
 		sqls = append(sqls, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN idempotency_key VARBINARY (%d) NULL`, r.EventsTable(), eventsourcing.MaxIdempotencyKeySize))
 	}
 	count = 0
+	err = dbx.Get(&count, columnQuery, r.EventsTable(), store.MetadataColumn)
+	if err != nil {
+		return faults.Wrap(err)
+	}
+	if count == 0 {
+		sqls = append(sqls, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s JSON NULL`, r.EventsTable(), store.MetadataColumn))
+	}
+	count = 0
 	err = dbx.Get(&count, "SELECT count(*) FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name=? AND index_name='evt_idem_key_uk'", r.EventsTable())
 	if err != nil {
 		return faults.Wrap(err)

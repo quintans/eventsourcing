@@ -71,6 +71,7 @@ type Event[K ID] struct {
 	Kind             Kind
 	Body             encoding.Base64
 	Discriminator    Discriminator
+	Metadata         Metadata
 	CreatedAt        time.Time
 	Migrated         bool
 }
@@ -120,6 +121,8 @@ type EventMigration struct {
 	Kind          Kind
 	Body          []byte
 	Discriminator Discriminator
+	// Metadata is saved in the new event. To keep the one of the event being replaced, copy it.
+	Metadata Metadata
 }
 
 func DefaultEventMigration[K ID](e *Event[K]) *EventMigration {
@@ -127,6 +130,7 @@ func DefaultEventMigration[K ID](e *Event[K]) *EventMigration {
 		Kind:          e.Kind,
 		Body:          e.Body,
 		Discriminator: e.Discriminator,
+		Metadata:      e.Metadata,
 	}
 }
 
@@ -152,7 +156,9 @@ type EventRecord[K ID] struct {
 	// IdempotencyKey, if not empty, is saved in the first event. If the aggregate already has it,
 	// nothing is saved and the error is ErrConcurrentModification.
 	IdempotencyKey string
-	Details        []EventRecordDetail
+	// Metadata, if not empty, is saved in all the events.
+	Metadata Metadata
+	Details  []EventRecordDetail
 }
 
 type EventRecordDetail struct {
@@ -462,6 +468,7 @@ func (es EventStore[T, K, PK]) save(
 		AggregateKind:  tName,
 		CreatedAt:      now,
 		IdempotencyKey: idempotencyKey,
+		Metadata:       MetadataFromCtx(ctx),
 		Details:        details,
 	}
 

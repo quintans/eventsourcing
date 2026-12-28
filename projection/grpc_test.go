@@ -36,6 +36,7 @@ func TestGrpcRepositoryRoundTrip(t *testing.T) {
 			Kind:             "MoneyDeposited",
 			Body:             []byte(`{"money":10}`),
 			Discriminator:    eventsourcing.Discriminator{"tenant": "acme"},
+			Metadata:         eventsourcing.Metadata{"actor": "u-1"},
 			CreatedAt:        createdAt,
 		}},
 	}

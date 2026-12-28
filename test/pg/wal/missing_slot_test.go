@@ -15,6 +15,7 @@ import (
 	"github.com/quintans/eventsourcing/store"
 	"github.com/quintans/eventsourcing/store/postgresql"
 	"github.com/quintans/eventsourcing/test"
+	"github.com/quintans/eventsourcing/test/storetests"
 	"github.com/quintans/eventsourcing/util/ids"
 )
 
@@ -244,5 +245,27 @@ func TestBackfillAppliesTheFilter(t *testing.T) {
 	require.Equal(t, id, f.data.GetEvents()[0].AggregateID)
 	require.Equal(t, eventsourcing.Discriminator{"tenant": "acme"}, f.data.GetEvents()[0].Discriminator)
 	require.NotEmpty(t, f.data.GetEvents()[0].Body)
+	stop()
+}
+
+func TestFeedDeliversTheMetadata(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	ctx := eventsourcing.SetCtxMetadata(t.Context(), storetests.Metadata)
+
+	// forwarded from the table
+	id := f.create(t, ctx)
+	f.deposit(t, id)
+	stop := f.run(t, nil)
+	f.requireVersions(t, 1, 2)
+
+	// and from the replication slot
+	f.waitStreaming(t)
+	require.NoError(t, f.es.Update(ctx, id, func(a *test.Account) (*test.Account, error) { return a, a.Deposit(1) }))
+	f.deposit(t, id)
+	f.requireVersions(t, 1, 2, 3, 4)
+	for i, want := range []eventsourcing.Metadata{storetests.Metadata, nil, storetests.Metadata, nil} {
+		require.Equal(t, want, f.data.GetEvents()[i].Metadata, "event %d", i)
+	}
 	stop()
 }

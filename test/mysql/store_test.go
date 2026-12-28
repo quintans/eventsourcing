@@ -53,6 +53,7 @@ type Event struct {
 	Migrated         bool               `db:"migrated"`
 	DiscTenant       store.NilString    `db:"disc_tenant,omitempty"`
 	IdempotencyKey   store.NilString    `db:"idempotency_key,omitempty"`
+	Metadata         store.NilString    `db:"metadata,omitempty"`
 }
 
 func connect(t *testing.T, dbConfig DBConfig) *sqlx.DB {

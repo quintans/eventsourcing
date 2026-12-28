@@ -61,6 +61,7 @@ type Event struct {
 	Kind             eventsourcing.Kind `bson:"kind,omitempty"`
 	Body             []byte             `bson:"body,omitempty"`
 	Discriminator    bson.M             `bson:"discriminator,omitempty"`
+	Metadata         map[string]string  `bson:"metadata,omitempty"`
 	CreatedAt        time.Time          `bson:"created_at,omitempty"`
 	Migration        int                `bson:"migration"`
 	Migrated         bool               `bson:"migrated"`
@@ -309,6 +310,7 @@ func (r *EsRepository[K, PK]) SaveEvent(ctx context.Context, eRec *eventsourcing
 					Body:             e.Body,
 					AggregateVersion: version,
 					Discriminator:    fromDiscriminator(disc),
+					Metadata:         eRec.Metadata,
 					CreatedAt:        eRec.CreatedAt,
 					IdempotencyKey:   key,
 				},
@@ -689,6 +691,7 @@ func (e *Event) toEventSourcingEvent[K eventsourcing.ID, PK eventsourcing.IDPt[K
 		Kind:             e.Kind,
 		Body:             e.Body,
 		Discriminator:    toDiscriminator(e.Discriminator),
+		Metadata:         e.Metadata,
 		CreatedAt:        e.CreatedAt,
 		Migrated:         e.Migrated,
 	}, nil

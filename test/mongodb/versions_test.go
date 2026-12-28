@@ -15,7 +15,7 @@ import (
 	"github.com/quintans/eventsourcing/util/ids"
 )
 
-func TestSnapshotVersionsAndIdempotencyKeys(t *testing.T) {
+func TestSnapshotVersionsIdempotencyKeysAndMetadata(t *testing.T) {
 	t.Parallel()
 
 	events, snapshots := test.RandStr("events"), test.RandStr("snapshots")
@@ -32,7 +32,9 @@ func TestSnapshotVersionsAndIdempotencyKeys(t *testing.T) {
 		return r
 	}
 
-	storetests.Run(t, open())
+	repo := open()
+	storetests.Run(t, repo)
+	storetests.RunMigration(t, repo)
 }
 
 func TestUpgradeOfAStoreFromAnOlderRelease(t *testing.T) {

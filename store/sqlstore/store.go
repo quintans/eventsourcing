@@ -26,7 +26,7 @@ const (
 	DefaultEventsTable = "events"
 
 	snapCols  = "id, aggregate_id, aggregate_version, aggregate_kind, state_version, body, created_at"
-	eventCols = "id, aggregate_id, aggregate_id_hash, aggregate_version, aggregate_kind, kind, body, created_at, migration, migrated"
+	eventCols = "id, aggregate_id, aggregate_id_hash, aggregate_version, aggregate_kind, kind, body, created_at, migration, migrated, " + store.MetadataColumn
 )
 
 // Dialect is what differs between the SQL databases.
@@ -48,6 +48,7 @@ type Event struct {
 	Migration        int
 	Migrated         bool
 	Discriminator    eventsourcing.Discriminator
+	Metadata         eventsourcing.Metadata
 	// IdempotencyKey is only used to insert the event.
 	IdempotencyKey string
 }
@@ -175,6 +176,7 @@ func (r *Repository[K, PK]) SaveEvent(ctx context.Context, eRec *eventsourcing.E
 				Body:             e.Body,
 				CreatedAt:        eRec.CreatedAt,
 				Discriminator:    disc,
+				Metadata:         eRec.Metadata,
 				IdempotencyKey:   key,
 			})
 			if err != nil {
@@ -217,6 +219,16 @@ func (r *Repository[K, PK]) discriminatorMerge(ctx context.Context, kind store.D
 // InsertEvent inserts the event and calls the transaction handlers.
 // A unique constraint violation is reported as [eventsourcing.ErrConcurrentModification].
 func (r *Repository[K, PK]) InsertEvent(ctx context.Context, tx store.Session, event *Event) error {
+	// NULL without metadata
+	var meta any
+	if len(event.Metadata) > 0 {
+		m, err := store.EncodeMetadata(event.Metadata)
+		if err != nil {
+			return err
+		}
+		meta = m
+	}
+
 	columns := []string{eventCols}
 	values := []any{
 		event.ID.String(),
@@ -229,6 +241,7 @@ func (r *Repository[K, PK]) InsertEvent(ctx context.Context, tx store.Session, e
 		event.CreatedAt,
 		event.Migration,
 		event.Migrated,
+		meta,
 	}
 	for k, v := range event.Discriminator {
 		columns = append(columns, store.DiscriminatorColumnPrefix+k)
@@ -612,6 +625,7 @@ func (r *Repository[K, PK]) queryEvents(ctx context.Context, query string, args 
 	events := []*eventsourcing.Event[K]{}
 	for rows.Next() {
 		event := Event{}
+		var meta []byte
 		dest := []any{
 			&event.ID,
 			&event.AggregateID,
@@ -623,6 +637,7 @@ func (r *Repository[K, PK]) queryEvents(ctx context.Context, query string, args 
 			&event.CreatedAt,
 			&event.Migration,
 			&event.Migrated,
+			&meta,
 		}
 		// an event saved without a discriminator has no value for it
 		values := make([]sql.NullString, len(keys))
@@ -633,6 +648,11 @@ func (r *Repository[K, PK]) queryEvents(ctx context.Context, query string, args 
 		err := rows.Scan(dest...)
 		if err != nil {
 			return nil, faults.Errorf("unable to scan to struct: %w", err)
+		}
+
+		event.Metadata, err = store.DecodeMetadata(meta)
+		if err != nil {
+			return nil, faults.Errorf("event '%s': %w", event.ID, err)
 		}
 
 		event.Discriminator = eventsourcing.Discriminator{}
@@ -672,6 +692,7 @@ func toEvent[K eventsourcing.ID, PK eventsourcing.IDPt[K]](e *Event) (*eventsour
 		Kind:             e.Kind,
 		Body:             e.Body,
 		Discriminator:    e.Discriminator,
+		Metadata:         e.Metadata,
 		CreatedAt:        e.CreatedAt,
 		Migrated:         e.Migrated,
 	}, nil

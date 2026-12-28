@@ -43,6 +43,7 @@ func (s *GrpcServer[K]) GetEvents(ctx context.Context, r *pb.GetEventsRequest) (
 			Kind:             v.Kind.String(),
 			Body:             v.Body,
 			Discriminators:   v.Discriminator,
+			Metadata:         v.Metadata,
 			CreatedAt:        createdAt,
 		}
 	}

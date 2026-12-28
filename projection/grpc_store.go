@@ -118,6 +118,7 @@ func (c *GrpcRepository[K, PK]) GetEvents(ctx context.Context, after, until even
 			Kind:             eventsourcing.Kind(v.Kind),
 			Body:             v.Body,
 			Discriminator:    v.Discriminators,
+			Metadata:         v.Metadata,
 			CreatedAt:        v.CreatedAt.AsTime(),
 		}
 	}

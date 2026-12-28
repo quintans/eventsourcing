@@ -344,6 +344,11 @@ func (f *Feed[K, PK]) valuesToEvent(values map[string]any) (*eventsourcing.Event
 		return nil, faults.Wrap(err)
 	}
 
+	meta, err := extractMetadata(values)
+	if err != nil {
+		return nil, faults.Errorf("event '%s': %w", id, err)
+	}
+
 	eid, err := eventid.Parse(id)
 	if err != nil {
 		return nil, faults.Wrap(err)
@@ -363,6 +368,7 @@ func (f *Feed[K, PK]) valuesToEvent(values map[string]any) (*eventsourcing.Event
 		Kind:             eventsourcing.Kind(kind),
 		Body:             body,
 		Discriminator:    disc,
+		Metadata:         meta,
 		CreatedAt:        createdAt,
 		Migrated:         migrated,
 	}, nil
@@ -433,6 +439,30 @@ func extractDiscriminator(values map[string]any) (eventsourcing.Discriminator, e
 		}
 		meta[k[len(store.DiscriminatorColumnPrefix):]] = s
 
+	}
+	return meta, nil
+}
+
+// extractMetadata gets the metadata from the JSON column, already decoded by the driver.
+func extractMetadata(values map[string]any) (eventsourcing.Metadata, error) {
+	val := values[store.MetadataColumn]
+	if val == nil {
+		return nil, nil
+	}
+	obj, ok := val.(map[string]any)
+	if !ok {
+		return nil, faults.Errorf("unexpected type %T in column '%s'", val, store.MetadataColumn)
+	}
+	if len(obj) == 0 {
+		return nil, nil
+	}
+	meta := make(eventsourcing.Metadata, len(obj))
+	for k, v := range obj {
+		s, ok := v.(string)
+		if !ok {
+			return nil, faults.Errorf("metadata '%s' must be a string, got %T", k, v)
+		}
+		meta[k] = s
 	}
 	return meta, nil
 }

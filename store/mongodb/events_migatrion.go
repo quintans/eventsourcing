@@ -231,6 +231,7 @@ func (r *EsRepository[K, PK]) saveMigration(
 				Kind:             mig.Kind,
 				Body:             mig.Body,
 				Discriminator:    fromDiscriminator(r.discriminator),
+				Metadata:         mig.Metadata,
 				CreatedAt:        now,
 				Migrated:         true,
 			}
