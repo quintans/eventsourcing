@@ -69,9 +69,14 @@ So the recorded position is the **earlier** of the current end of the bus and wh
 
 ### Interrupted replays
 
-The position is saved once and kept until the catchup is done. A replay that continues hours later still consumes from the first position, which fixes 3: whatever the first part missed was published after it.
+A replay does not start again from the beginning. Two things are saved:
 
-If that position expired, a new one is recorded and the replay continues 1 minute before its last saved event. Only here can a transaction that took longer than that be missed. Replaying from the beginning would avoid it, but might never finish if the replay takes longer than the retention.
+- **The progress in the event store**, as today: the last event handled by each split, saved every second (`UpdateResumeInterval`). After a restart, the replay continues 1 minute **before** the earliest of them. Today it continues exactly there.
+- **The position of the bus**, recorded once and kept until the catchup is done. A replay that continues hours later still consumes from the first position.
+
+The margin of 1 minute repeats a few events, and picks up most of the ones that were committed late, in the right order. The first position covers the rest, whatever the time that they took: they were published after it. Together they fix 3.
+
+If the position expired, a new one is recorded and the replay continues in the same way, 1 minute before its last saved event. Only here can an event be missed, if its transaction took longer than the margin.
 
 ### Order of the events of an aggregate
 
@@ -84,7 +89,7 @@ MongoDB does not guarantee it for a query that returns several batches, unless i
 
 The whole replay could be a single query, but a long one prevents PostgreSQL from cleaning old rows, and MongoDB keeps a snapshot for only 5 minutes by default.
 
-Progress is saved only while reading the pages. The last part is read again if it is interrupted.
+Progress is saved only while reading the pages. If the last part is interrupted, it is read again, together with the margin.
 
 ### Failures
 
@@ -143,7 +148,7 @@ The position is saved in the same `KVStore` as the resume tokens, under `<projec
 - **Larger margins.** Simple, but it only makes the losses less likely, and does nothing for 4 to 7.
 - **Compare positions of the database**, such as the WAL or the binlog. Every message would need one, each database has a different kind, and the outbox has none. It would avoid most repeated events, but projections have to be idempotent anyway.
 - **Start at the exact end of the bus**, without an overlap. Fewer repeated events, but it can lose the ones that are published before they are [visible](#the-exception-and-the-overlap).
-- **Record another position every time a replay is interrupted**, and go back 1 minute in the event store. Fewer repeated events, but it loses the ones of longer transactions.
+- **Record another position every time a replay is interrupted**, relying only on the margin in the event store. Fewer repeated events, but it loses the ones of longer transactions.
 - **Refuse to replay while the consumer group is running.** Safer, but it would get in the way of rolling deployments, and the lock already avoids two replays at the same time.
 - **A sequence number for all the events.** It would need all the writes to wait for each other. See [Event Ordering](../../README.md#event-ordering).
 
@@ -159,9 +164,11 @@ Each step is a pull request that is useful without the next ones.
 
 - Each situation of the table, as a test that fails before the change.
 - A simulation with the in-memory store and a simulated bus: random commit delays, clocks, interruptions and retention. Every event must be handled, and in the first delivery of each one, the versions of an aggregate must be in order. Orders that depend on an expired position or on a transaction longer than the margin are left out.
+- A replay that is interrupted continues from its progress, minus the margin, and not from the beginning.
 - A replay with constant writes, interrupted in the middle, with each database and with Kafka and NATS.
 
-## To decide
+## Decisions
 
-1. **Is it acceptable to repeat what was published during the replay?** The proposal assumes yes. It is what allows the clocks to be ignored.
-2. **When the position expires during a replay, continue or start again?** The proposal continues, with a margin of 1 minute.
+1. **What is published during the replay can be delivered again.** It is what allows the clocks to be ignored.
+2. **A restart continues from the last saved progress, with a safety margin**, and not from the beginning.
+3. **If the position expires during a replay, the replay also continues from there.** Starting again would not miss the events of long transactions, but it might never finish if the replay takes longer than the retention.
