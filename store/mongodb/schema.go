@@ -68,6 +68,24 @@ func (r *EsRepository[K, PK]) createSchema(ctx context.Context) error {
 			})
 	}
 
+	// Collections created by older releases do not have it. Creating an index that exists does nothing.
+	cmds = append(cmds, bson.D{
+		{Key: "createIndexes", Value: r.eventsCollectionName},
+		{Key: "indexes", Value: []bson.D{
+			{
+				{Key: "key", Value: bson.D{
+					{Key: "aggregate_id", Value: 1},
+					{Key: "idempotency_key", Value: 1},
+				}},
+				{Key: "name", Value: "unique_idempotency_key"},
+				{Key: "unique", Value: true},
+				{Key: "partialFilterExpression", Value: bson.D{
+					{Key: "idempotency_key", Value: bson.D{{Key: "$exists", Value: true}}},
+				}},
+			},
+		}},
+	})
+
 	if r.snapshotsCollectionName != "" && !slices.Contains(cNames, r.snapshotsCollectionName) {
 		cmds = append(cmds,
 			bson.D{

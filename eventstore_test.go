@@ -3,6 +3,7 @@ package eventsourcing_test
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -10,22 +11,26 @@ import (
 	"github.com/quintans/eventsourcing"
 	"github.com/quintans/eventsourcing/eventid"
 	"github.com/quintans/eventsourcing/test"
+	"github.com/quintans/eventsourcing/test/storetests"
 	"github.com/quintans/eventsourcing/util/ids"
 )
 
 // memRepo is an event store repository that keeps everything in memory.
 type memRepo struct {
+	mu        sync.Mutex
+	keys      map[string]bool
 	snapshots bool
 	events    map[ids.AggID][]*eventsourcing.Event[ids.AggID]
 	snaps     map[ids.AggID][]eventsourcing.Snapshot[ids.AggID]
 	// afterVersions records the versions that the events were asked from
 	afterVersions []int
 	// errors to fail with
-	saveErr, snapErr error
+	saveErr, snapErr, loadSnapErr error
 }
 
 func newMemRepo(snapshots bool) *memRepo {
 	return &memRepo{
+		keys:      map[string]bool{},
 		snapshots: snapshots,
 		events:    map[ids.AggID][]*eventsourcing.Event[ids.AggID]{},
 		snaps:     map[ids.AggID][]eventsourcing.Snapshot[ids.AggID]{},
@@ -33,12 +38,21 @@ func newMemRepo(snapshots bool) *memRepo {
 }
 
 func (r *memRepo) SaveEvent(_ context.Context, rec *eventsourcing.EventRecord[ids.AggID]) (eventid.EventID, uint32, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.saveErr != nil {
 		return eventid.Zero, 0, r.saveErr
 	}
 	stream := r.events[rec.AggregateID]
 	if int(rec.Version) != len(stream) {
 		return eventid.Zero, 0, eventsourcing.ErrConcurrentModification
+	}
+	if rec.IdempotencyKey != "" {
+		key := rec.AggregateID.String() + rec.IdempotencyKey
+		if r.keys[key] {
+			return eventid.Zero, 0, eventsourcing.ErrConcurrentModification
+		}
+		r.keys[key] = true
 	}
 	var id eventid.EventID
 	version := rec.Version
@@ -59,7 +73,18 @@ func (r *memRepo) SaveEvent(_ context.Context, rec *eventsourcing.EventRecord[id
 	return id, version, nil
 }
 
+func (r *memRepo) HasIdempotencyKey(_ context.Context, id ids.AggID, key string) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.keys[id.String()+key], nil
+}
+
 func (r *memRepo) GetSnapshot(_ context.Context, id ids.AggID) (eventsourcing.Snapshot[ids.AggID], error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.loadSnapErr != nil {
+		return eventsourcing.Snapshot[ids.AggID]{}, r.loadSnapErr
+	}
 	snaps := r.snaps[id]
 	if len(snaps) == 0 {
 		return eventsourcing.Snapshot[ids.AggID]{}, nil
@@ -72,6 +97,8 @@ func (r *memRepo) IsSnapshotEnabled() bool {
 }
 
 func (r *memRepo) SaveSnapshot(_ context.Context, snap *eventsourcing.Snapshot[ids.AggID]) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.snapErr != nil {
 		return r.snapErr
 	}
@@ -80,6 +107,8 @@ func (r *memRepo) SaveSnapshot(_ context.Context, snap *eventsourcing.Snapshot[i
 }
 
 func (r *memRepo) GetAggregateEvents(_ context.Context, id ids.AggID, snapVersion int) ([]*eventsourcing.Event[ids.AggID], error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.afterVersions = append(r.afterVersions, snapVersion)
 	var out []*eventsourcing.Event[ids.AggID]
 	for _, e := range r.events[id] {
@@ -101,13 +130,19 @@ func (r *memRepo) Forget(_ context.Context, req eventsourcing.ForgetRequest[ids.
 		}
 		e.Body = body
 	}
-	for k, s := range r.snaps[req.AggregateID] {
+	var snaps []eventsourcing.Snapshot[ids.AggID]
+	for _, s := range r.snaps[req.AggregateID] {
 		body, err := forget(s.AggregateKind, s.Body)
+		if errors.Is(err, eventsourcing.ErrDiscardSnapshot) {
+			continue
+		}
 		if err != nil {
 			return err
 		}
-		r.snaps[req.AggregateID][k].Body = body
+		s.Body = body
+		snaps = append(snaps, s)
 	}
+	r.snaps[req.AggregateID] = snaps
 	return nil
 }
 
@@ -305,6 +340,34 @@ func TestAFailedSnapshotWithoutAHandlerDoesNotFailTheSave(t *testing.T) {
 
 	id := createAccount(t, es)
 	require.Len(t, repo.events[id], 2)
+}
+
+func TestSnapshotVersionsAndIdempotencyKeys(t *testing.T) {
+	storetests.Run(t, newMemRepo(true))
+}
+
+func TestAggregateIsLoadedWithoutItsSnapshot(t *testing.T) {
+	repo := newMemRepo(true)
+	var reported []error
+	es := newAccountStore(t, repo,
+		eventsourcing.EsSnapshotThreshold(2),
+		eventsourcing.EsSnapshotErrorHandler(func(_ context.Context, err error) { reported = append(reported, err) }),
+	)
+	id := createAccount(t, es)
+
+	repo.loadSnapErr = errors.New("snapshots unavailable")
+	acc, err := es.Retrieve(t.Context(), id)
+	require.NoError(t, err)
+	require.Equal(t, int64(110), acc.Balance())
+	require.Len(t, reported, 1)
+	require.ErrorIs(t, reported[0], repo.loadSnapErr)
+
+	// giving up is not a failure of the snapshot
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = es.Retrieve(ctx, id)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Len(t, reported, 1)
 }
 
 func TestSnapshotThresholdNeedsARepositoryWithSnapshots(t *testing.T) {

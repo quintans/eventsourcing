@@ -7,6 +7,7 @@ package sqlstore
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -24,7 +25,7 @@ import (
 const (
 	DefaultEventsTable = "events"
 
-	snapCols  = "id, aggregate_id, aggregate_version, aggregate_kind, body, created_at"
+	snapCols  = "id, aggregate_id, aggregate_version, aggregate_kind, state_version, body, created_at"
 	eventCols = "id, aggregate_id, aggregate_id_hash, aggregate_version, aggregate_kind, kind, body, created_at, migration, migrated"
 )
 
@@ -47,6 +48,8 @@ type Event struct {
 	Migration        int
 	Migrated         bool
 	Discriminator    eventsourcing.Discriminator
+	// IdempotencyKey is only used to insert the event.
+	IdempotencyKey string
 }
 
 type Snapshot struct {
@@ -54,6 +57,7 @@ type Snapshot struct {
 	AggregateID      string
 	AggregateVersion uint32
 	AggregateKind    eventsourcing.Kind
+	StateVersion     uint32
 	Body             []byte
 	CreatedAt        time.Time
 	Discriminator    eventsourcing.Discriminator
@@ -154,9 +158,13 @@ func (r *Repository[K, PK]) SaveEvent(ctx context.Context, eRec *eventsourcing.E
 	err := r.WithTx(ctx, func(c context.Context, tx store.Session) error {
 		aggIDStr := eRec.AggregateID.String()
 		disc := r.discriminatorMerge(ctx, store.OnPersist)
-		for _, e := range eRec.Details {
+		for i, e := range eRec.Details {
 			version++
 			id = e.ID
+			key := ""
+			if i == 0 {
+				key = eRec.IdempotencyKey
+			}
 			err := r.InsertEvent(c, tx, &Event{
 				ID:               id,
 				AggregateID:      aggIDStr,
@@ -167,6 +175,7 @@ func (r *Repository[K, PK]) SaveEvent(ctx context.Context, eRec *eventsourcing.E
 				Body:             e.Body,
 				CreatedAt:        eRec.CreatedAt,
 				Discriminator:    disc,
+				IdempotencyKey:   key,
 			})
 			if err != nil {
 				return faults.Wrap(err)
@@ -180,6 +189,19 @@ func (r *Repository[K, PK]) SaveEvent(ctx context.Context, eRec *eventsourcing.E
 	}
 
 	return id, version, nil
+}
+
+func (r *Repository[K, PK]) HasIdempotencyKey(ctx context.Context, aggregateID K, key string) (bool, error) {
+	sess := r.Session(ctx)
+	query := fmt.Sprintf("SELECT id FROM %s WHERE aggregate_id = ? AND idempotency_key = ?", r.cfg.EventsTable)
+	rows, err := sess.QueryxContext(ctx, sess.Rebind(query), aggregateID.String(), key)
+	if err != nil {
+		return false, faults.Errorf("querying idempotency key (SQL=%s): %w", query, err)
+	}
+	defer rows.Close()
+
+	found := rows.Next()
+	return found, faults.Wrap(rows.Err())
 }
 
 func (r *Repository[K, PK]) discriminatorMerge(ctx context.Context, kind store.DiscriminatorHookKind) eventsourcing.Discriminator {
@@ -211,6 +233,11 @@ func (r *Repository[K, PK]) InsertEvent(ctx context.Context, tx store.Session, e
 	for k, v := range event.Discriminator {
 		columns = append(columns, store.DiscriminatorColumnPrefix+k)
 		values = append(values, v)
+	}
+
+	if event.IdempotencyKey != "" {
+		columns = append(columns, "idempotency_key")
+		values = append(values, event.IdempotencyKey)
 	}
 
 	query := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", r.cfg.EventsTable, strings.Join(columns, ", "), bindVars(len(values)))
@@ -300,6 +327,7 @@ func (r *Repository[K, PK]) getSnapshots(ctx context.Context, discriminator even
 			&snap.AggregateID,
 			&snap.AggregateVersion,
 			&snap.AggregateKind,
+			&snap.StateVersion,
 			&snap.Body,
 			&snap.CreatedAt,
 		}
@@ -334,6 +362,7 @@ func (r *Repository[K, PK]) SaveSnapshot(ctx context.Context, snapshot *eventsou
 		AggregateID:      snapshot.AggregateID.String(),
 		AggregateVersion: snapshot.AggregateVersion,
 		AggregateKind:    snapshot.AggregateKind,
+		StateVersion:     snapshot.StateVersion,
 		Body:             snapshot.Body,
 		CreatedAt:        snapshot.CreatedAt.UTC(),
 		Discriminator:    disc,
@@ -350,6 +379,7 @@ func (r *Repository[K, PK]) insertSnapshot(ctx context.Context, x store.Session,
 		s.AggregateID,
 		s.AggregateVersion,
 		s.AggregateKind,
+		s.StateVersion,
 		s.Body,
 		s.CreatedAt,
 	}
@@ -428,6 +458,13 @@ func (r *Repository[K, PK]) Forget(ctx context.Context, request eventsourcing.Fo
 	qry = sess.Rebind(fmt.Sprintf("UPDATE %s SET body = ? WHERE id = ?", r.cfg.SnapshotsTable))
 	for _, snap := range snaps {
 		body, err := forget(snap.AggregateKind, snap.Body)
+		if errors.Is(err, eventsourcing.ErrDiscardSnapshot) {
+			del := sess.Rebind(fmt.Sprintf("DELETE FROM %s WHERE id = ?", r.cfg.SnapshotsTable))
+			if _, err := sess.ExecContext(ctx, del, snap.ID.String()); err != nil {
+				return faults.Errorf("discarding snapshot ID %s: %w", snap.ID, err)
+			}
+			continue
+		}
 		if err != nil {
 			return err
 		}

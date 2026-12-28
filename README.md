@@ -33,6 +33,7 @@ go get github.com/quintans/eventsourcing
 
 * **Event Store Database**: Persistent storage for domain events
 * **Snapshots**: Performance optimization for aggregate reconstruction
+* **Idempotent Changes**: Commands that can be safely repeated
 * **GDPR Compliance**: Event forgetting capabilities
 * **Discriminators**: Additional fields/columns for event filtering
 * **Reactive Streaming**: Real-time database change propagation to message buses
@@ -218,7 +219,33 @@ Snapshots use the memento pattern to capture the state of an aggregate, so that 
 
 They are enabled by giving the repository a snapshots table (`WithSnapshotsTable`, `WithSnapshotsCollection` in MongoDB) and the event store a threshold (`eventsourcing.EsSnapshotThreshold`). A snapshot is saved when the events applied since the last one reach the threshold.
 
-Snapshots improve the retrieval of aggregates but don't affect consistency. A failed snapshot save is acceptable, since the aggregate is still loaded from its events. `Create` and `Update` don't return its error. It is logged, or passed to the function set with `eventsourcing.EsSnapshotErrorHandler`, and the next change tries again.
+Raise the version of the snapshots whenever the fields of the aggregate, or what its event handlers do to them, change. The snapshots saved with another version are ignored, and the aggregate is loaded from its events. Without raising it, the aggregate is loaded with an outdated state, without an error. An aggregate without this method has version 0.
+
+```go
+func (*Account) SnapshotVersion() uint32 { return 1 }
+```
+
+Snapshots improve the retrieval of aggregates but don't affect consistency. If a snapshot cannot be loaded, the aggregate is loaded from its events. A failed snapshot save is acceptable, since the aggregate is still loaded from its events. `Create` and `Update` don't return its error. It is logged, or passed to the function set with `eventsourcing.EsSnapshotErrorHandler`, and the next change tries again.
+
+### Idempotent Changes
+
+A command can be repeated, because a client retries a request or a message is delivered again. With an idempotency key, the change is applied only once.
+
+```go
+_ = es.Update(ctx, id, func(a *test.Account) (*test.Account, error) {
+	return a, a.Deposit(5)
+}, eventsourcing.WithIdempotencyKey("refunds/"+eventID))
+```
+
+The key is saved with the events, in the same transaction. If the aggregate already has the key, `Update` returns without calling the function.
+
+- Use a key that is the same in every attempt, with the name of the process that makes the change. A key reused for another change silently skips it. It can have up to 255 bytes.
+- Each key belongs to one aggregate. If a process changes several and stops halfway, a retry skips the ones that are done.
+- Simultaneous calls can still return `ErrConcurrentModification`. Try again with the same key.
+- If the function does not produce events, the key is not saved, and it runs again the next time.
+- `Forget` does not change the keys, so they must not have personal data.
+
+`Create` does not need a key. Derive the ID of the aggregate from the request, and treat `ErrConcurrentModification` as already created.
 
 ### Discriminators
 
@@ -287,7 +314,7 @@ A split is a slice of the events, by the hash of the aggregate ID. Splits are us
 
 GDPR requires the complete removal of personally identifiable information. This means that event store data must change, which is an exception to the append-only rule.
 
-`Forget` rewrites the events of a kind, and the snapshots, of an aggregate.
+`Forget` rewrites the events of a kind, and the snapshots, of an aggregate. A snapshot that can no longer be decoded is deleted.
 
 ```go
 repo, _ := mysql.NewStoreWithURL[ids.AggID](dbURL, mysql.WithSnapshotsTable[ids.AggID]("snapshots"))
@@ -711,5 +738,33 @@ Breaking changes in the latest revision:
 - The PostgreSQL and MySQL stores share their logic in `store/sqlstore`. Their `Event`, `Snapshot` and `OutboxRepository` types are aliases of the ones in that package.
 - **A projection is no longer replayed only because its last catchup is older than the catchup window.** It is replayed if the message bus may no longer have the events after its last position.
 - **The NATS durable consumers are kept when a projection stops**, instead of being deleted. Projections that were stopped by an older release catch up once more in their next start.
+- **The tables have new columns**, added when the store is created: `idempotency_key`, with a unique index, in the events table and `state_version` in the snapshots table. MongoDB has a new index in the events collection. See [below](#adding-the-idempotency-key-to-a-large-events-table) for large tables.
+- **`EsRepository` has a new method, `HasIdempotencyKey`**, and `EventStorer.Update` accepts options. Custom repositories also have to save `EventRecord.IdempotencyKey` and `Snapshot.StateVersion`, and to delete a snapshot when the function given to `Forget` returns `ErrDiscardSnapshot`.
+- **A snapshot that cannot be loaded no longer fails `Retrieve` and `Update`.** The error goes to `EsSnapshotErrorHandler`.
 - `jsoncodec` no longer changes the global jsoniter configuration.
 - **The PostgreSQL feed forwards the stored events when its replication slot is missing**, including all the existing events on its first run. It needs PostgreSQL 12 or later and select permission on the events table. Its resume tokens now include an event ID. Tokens saved by older releases are accepted, but if the slot is missing all the events are forwarded again. An older release cannot read the new tokens.
+
+### Adding the idempotency key to a large events table
+
+The store creates the column and the index when they do not exist. In PostgreSQL, creating the index blocks the writes to the table until it is done, and the user needs to own the table. To avoid it, create them before upgrading. An older release keeps working with them.
+
+```sql
+-- PostgreSQL. Replace 'events' with the name of the table
+ALTER TABLE events ADD COLUMN idempotency_key VARCHAR(255) NULL;
+CREATE UNIQUE INDEX CONCURRENTLY events_idem_key_uk ON events (aggregate_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+
+-- MySQL
+ALTER TABLE events ADD COLUMN idempotency_key VARBINARY(255) NULL;
+CREATE UNIQUE INDEX evt_idem_key_uk ON events (aggregate_id, idempotency_key);
+```
+
+With MySQL, upgrade the services that run the feed before adding the column. The feed of older releases stops when it reads the events from before a column was added.
+
+With MongoDB and `WithSkipSchemaCreation`, create the index by hand.
+
+```js
+db.events.createIndex(
+  { aggregate_id: 1, idempotency_key: 1 },
+  { name: "unique_idempotency_key", unique: true, partialFilterExpression: { idempotency_key: { $exists: true } } }
+)
+```
