@@ -27,7 +27,7 @@ go get github.com/quintans/eventsourcing
 
 | Component | Implementations |
 |---|---|
-| Event stores | MySQL, PostgreSQL, MongoDB |
+| Event stores | MySQL, PostgreSQL, MongoDB, in memory (for tests) |
 | Message buses | NATS (JetStream), Kafka |
 | Distributed locks | Redis, Consul |
 
@@ -442,6 +442,25 @@ Here are the steps to migrate:
 4) finally, for each aggregate (user) in the system, we calculate the new state from all events of the aggregate, and save the result to `users2`. In each transaction which updates the state for a single aggregate, we additionally insert a **no-op** event for that aggregate with an incremented version number. This blocks the update process of any commands that might produce events for this aggregate concurrently. By inserting an event with the next version number, we ensure that we won’t miss any events during the snapshot reconstruction.
 
 5) once this is done, we can remove any logic that updated or used `users` and drop it from the database.
+
+### Testing Without a Database
+
+The `store/memory` package has an event store that keeps everything in memory, so the code that uses aggregates can be tested without a database.
+
+```go
+repo := memory.NewStore[ids.AggID]()
+es, _ := eventsourcing.NewEventStore[*test.Account](repo, test.NewJSONCodec())
+
+acc, _ := test.NewAccount("Paulo", 100)
+_ = es.Create(ctx, acc)
+
+// what was saved
+events, _ := repo.GetAggregateEvents(ctx, acc.GetID(), -1)
+```
+
+It passes the same tests as the databases for optimistic locking, snapshots, idempotency keys, metadata, discriminators, `Forget` and migrations. Snapshots are enabled with `memory.WithSnapshots()`. As in a database, the discriminator keys must be declared, with `memory.WithDiscriminatorKeys`. The events are also returned by `GetEvents`, which a projection uses to catch up.
+
+It has no transactions, transaction handlers, outbox or feed. Test what depends on them with a database.
 
 ### Remote Event Store
 
