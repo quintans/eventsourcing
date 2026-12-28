@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cenkalti/backoff/v4"
 	"github.com/quintans/eventsourcing"
 	"github.com/quintans/faults"
 
@@ -38,6 +39,8 @@ type resumeKV struct {
 // If it is unable to acquire the lock because it is held by another process, it will wait for its release.
 // In the end it will fire up the subscribers.
 // All this will happen in a separate go routine allowing the service to completely start up.
+//
+// If the handler fails, the same event is tried again until it succeeds or the worker is stopped.
 //
 // Catchup resumes from the earliest saved split position. Handlers must
 // tolerate redelivery during recovery and the transition to live consumption.
@@ -350,7 +353,7 @@ func catching[K eventsourcing.ID](
 	updateResumeInterval := util.IfZero(options.UpdateResumeInterval, defaultUpdateResumeInterval)
 
 	handle := func(ctx context.Context, msg *sink.Message[K]) error {
-		err := projection.Handle(ctx, Message[K]{
+		err := handleWithRetry(ctx, logger, projection, Message[K]{
 			Meta: Meta{
 				Name:      name,
 				Kind:      MessageKindCatchup,
@@ -384,6 +387,29 @@ func catching[K eventsourcing.ID](
 	logger.Info("All events replayed for the catchup.", "count", count)
 
 	return nil
+}
+
+// handleWithRetry handles a replayed event, trying again until it succeeds or the context is done.
+// The events after it have to wait, as they do when the message bus delivers an event again.
+func handleWithRetry[K eventsourcing.ID](ctx context.Context, logger *slog.Logger, projection Projection[K], msg Message[K]) error {
+	bo := backoff.NewExponentialBackOff()
+	bo.InitialInterval = 100 * time.Millisecond
+	bo.MaxInterval = 10 * time.Second
+	bo.MaxElapsedTime = 0 // never gives up
+
+	return backoff.RetryNotify(
+		func() error {
+			if err := ctx.Err(); err != nil {
+				return backoff.Permanent(err)
+			}
+			return projection.Handle(ctx, msg)
+		},
+		backoff.WithContext(bo, ctx),
+		func(err error, wait time.Duration) {
+			logger.Error("Failed to handle a replayed event. Trying again",
+				"eventID", msg.Message.ID, "kind", msg.Message.Kind, "partition", msg.Meta.Partition, "wait", wait, log.Err(err))
+		},
+	)
 }
 
 func getSavedToken(ctx context.Context, topic string, partition uint32, prjName string, resumeStore store.KVRStore) (Token, error) {

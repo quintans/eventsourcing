@@ -157,8 +157,8 @@ func once[T eventsourcing.Aggregater[ids.AggID]](
 	do func(T) error,
 ) error {
 	key := fmt.Sprintf("transfer/%s/%s", transferID, step)
-	// Someone else can change the aggregate at the same time. It is retried here because
-	// an error stops a projection that is catching up.
+	// Someone else can change the aggregate at the same time. It is retried here because it succeeds right away,
+	// while an error makes the events that follow wait longer.
 	return retry.Do(
 		func() error {
 			return es.Update(ctx, id, func(a T) (T, error) { return a, do(a) }, eventsourcing.WithIdempotencyKey(key))

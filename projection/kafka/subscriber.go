@@ -22,6 +22,11 @@ import (
 	"github.com/quintans/eventsourcing/sink"
 )
 
+// NewSubscriberWithBrokers creates a subscriber with its own client, that is closed when the context is done.
+//
+// Without a valid offset, a partition is consumed from its oldest message, whatever the configuration has in
+// Consumer.Offsets.Initial. It happens when a partition is added to the topic, or when the offset has expired.
+// Starting from the newest one would silently skip messages.
 func NewSubscriberWithBrokers[K eventsourcing.ID, PK eventsourcing.IDPt[K]](
 	ctx context.Context,
 	logger *slog.Logger,
@@ -33,6 +38,7 @@ func NewSubscriberWithBrokers[K eventsourcing.ID, PK eventsourcing.IDPt[K]](
 		config = sarama.NewConfig()
 	}
 	config.Consumer.Return.Errors = true
+	config.Consumer.Offsets.Initial = sarama.OffsetOldest
 
 	client, err := sarama.NewClient(brokers, config)
 	if err != nil {
@@ -80,6 +86,10 @@ type Subscriber[K eventsourcing.ID] struct {
 	shutdownHooks []func()
 }
 
+// NewSubscriberWithClient creates a subscriber with a client that belongs to the caller.
+//
+// Set Consumer.Offsets.Initial to sarama.OffsetOldest in the configuration of the client. The default is the newest
+// message, which skips the ones of a partition that was added to the topic or whose offset has expired.
 func NewSubscriberWithClient[K eventsourcing.ID, PK eventsourcing.IDPt[K]](
 	logger *slog.Logger,
 	client sarama.Client,
@@ -88,6 +98,10 @@ func NewSubscriberWithClient[K eventsourcing.ID, PK eventsourcing.IDPt[K]](
 ) (*Subscriber[K], error) {
 	if topic == "" {
 		return nil, faults.New("empty topic provided")
+	}
+
+	if client.Config().Consumer.Offsets.Initial != sarama.OffsetOldest {
+		logger.Warn("Messages can be skipped. Set Consumer.Offsets.Initial to OffsetOldest in the Kafka client", "topic", topic)
 	}
 
 	partitions, err := client.Partitions(topic)

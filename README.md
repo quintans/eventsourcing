@@ -595,6 +595,8 @@ A custom `projection.Consumer` can implement `projection.Resumer` to do the same
 
 The overlap between the two sources is the reason a projection must be idempotent.
 
+If the handler returns an error, the same event is tried again, during the replay and after it, and the events that follow wait. An event that can never be handled blocks them, so the handler should skip it, or save it somewhere else, instead of returning an error.
+
 ## Design Rationale
 
 This section explains the reasoning behind key design decisions.
@@ -840,6 +842,8 @@ Breaking changes in the latest revision:
 - **A snapshot that cannot be loaded no longer fails `Retrieve` and `Update`.** The error goes to `EsSnapshotErrorHandler`.
 - **A migration keeps the discriminators of the events**, instead of replacing them with the ones of the context or of the repository. The SQL stores refuse to migrate a table with discriminators that were not declared. See [below](#repairing-the-discriminators-lost-in-a-migration) to repair events migrated by an older release.
 - **`MigrateConsistentProjection` saves the no-op events with the discriminators of the aggregate.** Without them, an aggregate loaded by its tenant could not be updated after the migration. It also refuses a table with discriminators that were not declared. See [below](#repairing-the-no-op-events-without-discriminators) to repair the ones saved by an older release.
+- **An error of a projection handler during the replay no longer stops the projection.** The event is tried again until it succeeds, as it already was after the replay.
+- **A Kafka partition without a valid offset is consumed from its oldest message**, instead of the newest. With `NewSubscriberWithClient`, set `Consumer.Offsets.Initial` to `sarama.OffsetOldest` in the client.
 - `jsoncodec` no longer changes the global jsoniter configuration.
 - **The PostgreSQL feed forwards the stored events when its replication slot is missing**, including all the existing events on its first run. It needs PostgreSQL 12 or later and select permission on the events table. Its resume tokens now include an event ID. Tokens saved by older releases are accepted, but if the slot is missing all the events are forwarded again. An older release cannot read the new tokens.
 
