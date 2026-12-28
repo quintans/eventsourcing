@@ -454,7 +454,7 @@ Boot Partitioned Projection
 - Replay all events from the last recorded position from the event store up to a safe time margin (Catchup).
 - Switch to the event bus and start consuming from the last event position (Live).
 
-The projector periodically saves a resume token for each catchup split in the supplied key-value store. After an interruption, replay starts at the earliest saved position across all splits. A split without a token requires replay from the beginning. Once all splits are marked done, the projector can resume live consumption directly while the saved position is within the catchup window.
+The projector periodically saves a resume token for each catchup split in the supplied key-value store. After an interruption, replay starts at the earliest saved position across all splits. A split without a token requires replay from the beginning. Once all splits are marked done, a restart resumes live consumption directly, however long ago the catchup was, as long as the message bus still has all the messages after the last position of the projection. If it does not, the projection catches up again.
 
 #### Idempotency
 
@@ -468,7 +468,11 @@ For a non-idempotent update such as incrementing a balance, implement `applyOnce
 1. Consume events from the event store until X ago (`CatchUpOptions.StartOffset`, default: 1 minute)
 2. Save the last consumed event ID as it goes
 3. Start consuming the event bus from 2×X ago
-4. On restart, resume from the last saved position. If it is older than the catchup window (`CatchUpOptions.CatchUpWindow`, default: 3 days), replay from the event store again
+4. On restart, continue from the last position in the event bus. If the event bus may no longer have all the events after it, replay from the event store again, starting where the last catchup ended
+
+With Kafka, the position is the committed offset of the consumer group. With NATS, it is a durable consumer for each partition, that is kept when the projection stops. Delete it if the projection is retired. If the stream removes old messages, a projection that has no acknowledged message left in the stream is replayed, since NATS does not tell if it missed any.
+
+A custom `projection.Consumer` can implement `projection.Resumer` to do the same. Without it, a restart replays if the last catchup is older than the catchup window (`CatchUpOptions.CatchUpWindow`, default: 3 days).
 
 The overlap between the two sources is the reason a projection must be idempotent.
 
@@ -705,5 +709,7 @@ Breaking changes in the latest revision:
 - `projection.NewGrpcRepository` returns `(*GrpcRepository, error)` and has a `Close`.
 - `projection.PartitionedWorkers` lost its unused `splitIds` parameter.
 - The PostgreSQL and MySQL stores share their logic in `store/sqlstore`. Their `Event`, `Snapshot` and `OutboxRepository` types are aliases of the ones in that package.
+- **A projection is no longer replayed only because its last catchup is older than the catchup window.** It is replayed if the message bus may no longer have the events after its last position.
+- **The NATS durable consumers are kept when a projection stops**, instead of being deleted. Projections that were stopped by an older release catch up once more in their next start.
 - `jsoncodec` no longer changes the global jsoniter configuration.
 - **The PostgreSQL feed forwards the stored events when its replication slot is missing**, including all the existing events on its first run. It needs PostgreSQL 12 or later and select permission on the events table. Its resume tokens now include an event ID. Tokens saved by older releases are accepted, but if the slot is missing all the events are forwarded again. An older release cannot read the new tokens.

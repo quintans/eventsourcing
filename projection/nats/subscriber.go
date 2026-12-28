@@ -2,6 +2,7 @@ package nats
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -69,7 +70,10 @@ func WithMsgCodec[K eventsourcing.ID](codec sink.Codec[K]) SubOption[K] {
 	}
 }
 
-var _ projection.Consumer[*ulid.ULID] = (*Subscriber[*ulid.ULID])(nil)
+var (
+	_ projection.Consumer[*ulid.ULID] = (*Subscriber[*ulid.ULID])(nil)
+	_ projection.Resumer              = (*Subscriber[*ulid.ULID])(nil)
+)
 
 type Subscriber[K eventsourcing.ID] struct {
 	logger *slog.Logger
@@ -107,6 +111,98 @@ func NewSubscriber[K eventsourcing.ID, PK eventsourcing.IDPt[K]](
 
 func (s *Subscriber[K]) Topic() string {
 	return s.topic.Topic
+}
+
+// CanResume reports whether every partition has a durable consumer for the projection
+// and the stream still has all the messages after its position.
+func (s *Subscriber[K]) CanResume(ctx context.Context, projName string) (bool, error) {
+	name := s.consumerName(projName)
+	for _, part := range s.topic.Partitions {
+		stream, err := snats.ComposeTopic(s.topic.Topic, part)
+		if err != nil {
+			return false, faults.Wrap(err)
+		}
+		consumer, err := s.js.ConsumerInfo(stream, name, nats.Context(ctx))
+		if errors.Is(err, nats.ErrConsumerNotFound) {
+			s.logger.Info("Cannot resume without a durable consumer", "stream", stream, "consumer", name)
+			return false, nil
+		}
+		if err != nil {
+			return false, faults.Errorf("getting consumer '%s' of stream '%s': %w", name, stream, err)
+		}
+		info, err := s.js.StreamInfo(stream, nats.Context(ctx))
+		if err != nil {
+			return false, faults.Errorf("getting stream '%s': %w", stream, err)
+		}
+
+		// When messages are removed, the server moves the position of the consumer to the first one that is left,
+		// hiding the ones that were missed. So, unless nothing was ever removed, the position is only trusted
+		// if the stream still has a message acknowledged by the consumer.
+		first, acked := info.State.FirstSeq, consumer.AckFloor.Stream
+		if first > 1 && acked < first {
+			s.logger.Info("Cannot resume from the position of the consumer",
+				"stream", stream, "consumer", name, "acknowledged", acked, "first", first,
+			)
+			return false, nil
+		}
+	}
+
+	return true, nil
+}
+
+// consumerName is the name of the durable consumer and of its queue group.
+func (s *Subscriber[K]) consumerName(projName string) string {
+	// no dots (.) allowed
+	return strings.ReplaceAll(fmt.Sprintf("%s:%s", s.topic.Topic, projName), ".", "_")
+}
+
+// ensureConsumer makes sure that there is a durable consumer. With a start time, its position is replaced.
+//
+// It is not left to the subscription because a consumer created by the subscription is deleted when it ends,
+// losing the position of the projection.
+func (s *Subscriber[K]) ensureConsumer(stream, name string, startTime *time.Time, ackWait time.Duration) error {
+	cfg := &nats.ConsumerConfig{
+		Durable:        name,
+		DeliverGroup:   name,
+		DeliverSubject: nats.NewInbox(),
+		FilterSubject:  stream,
+		DeliverPolicy:  nats.DeliverAllPolicy,
+		AckPolicy:      nats.AckExplicitPolicy,
+		AckWait:        ackWait,
+		MaxAckPending:  1,
+	}
+	if startTime != nil {
+		cfg.DeliverPolicy = nats.DeliverByStartTimePolicy
+		cfg.OptStartTime = startTime
+	}
+
+	info, err := s.js.ConsumerInfo(stream, name)
+	if err != nil && !errors.Is(err, nats.ErrConsumerNotFound) {
+		return faults.Errorf("getting consumer: %w", err)
+	}
+	if err == nil {
+		if startTime == nil {
+			if info.Config.AckWait == ackWait {
+				return nil
+			}
+			info.Config.AckWait = ackWait
+			_, err := s.js.UpdateConsumer(stream, &info.Config)
+			return faults.Wrapf(err, "updating consumer")
+		}
+		// the start of a consumer cannot be changed
+		if err := s.js.DeleteConsumer(stream, name); err != nil && !errors.Is(err, nats.ErrConsumerNotFound) {
+			return faults.Errorf("replacing consumer: %w", err)
+		}
+		// other instances may be subscribed to it
+		cfg.DeliverSubject = info.Config.DeliverSubject
+	}
+
+	_, err = s.js.AddConsumer(stream, cfg)
+	if errors.Is(err, nats.ErrConsumerNameAlreadyInUse) {
+		// another instance has just created it
+		return nil
+	}
+	return faults.Wrapf(err, "creating consumer")
 }
 
 func (s *Subscriber[K]) StartConsumer(ctx context.Context, startTime *time.Time, projName string, handler projection.ConsumerHandler[K], options ...projection.ConsumerOption[K]) (er error) {
@@ -147,21 +243,15 @@ func (s *Subscriber[K]) StartConsumer(ctx context.Context, startTime *time.Time,
 				return
 			}
 		}
-		// no dots (.) allowed
-		groupName := strings.ReplaceAll(fmt.Sprintf("%s:%s", s.topic.Topic, projName), ".", "_")
-
-		natsOpts := []nats.SubOpt{
-			nats.Durable(groupName),
-			nats.MaxAckPending(1),
-			nats.AckExplicit(),
-			nats.AckWait(opts.AckWait),
-		}
+		groupName := s.consumerName(projName)
 		if startTime != nil {
 			logger.Info("Starting consumer from start time", "from", *startTime, "partition", part)
-			natsOpts = append(natsOpts, nats.StartTime(*startTime))
+		}
+		if err := s.ensureConsumer(natsTopic, groupName, startTime, opts.AckWait); err != nil {
+			return faults.Errorf("preparing consumer '%s' of stream '%s': %w", groupName, natsTopic, err)
 		}
 
-		sub, err := s.js.QueueSubscribe(natsTopic, groupName, callback, natsOpts...)
+		sub, err := s.js.QueueSubscribe(natsTopic, groupName, callback, nats.Bind(natsTopic, groupName), nats.ManualAck())
 		if err != nil {
 			return faults.Errorf("subscribing to %s: %w", natsTopic, err)
 		}
