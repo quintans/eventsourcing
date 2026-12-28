@@ -94,24 +94,21 @@ func DehydratedAccount(id ids.AggID) *Account {
 }
 ```
 
-The codec turns events and snapshots into bytes and back. It needs a factory for every kind of aggregate and event.
+The codec turns events and snapshots into bytes and back. Every aggregate and event has to be registered, to be decoded.
 
 ```go
 func NewJSONCodec() *jsoncodec.Codec[ids.AggID] {
 	c := jsoncodec.New[ids.AggID]()
-	c.RegisterFactory(KindAccount, func(id ids.AggID) eventsourcing.Kinder {
-		return DehydratedAccount(id)
-	})
-	c.RegisterFactory(KindAccountCreated, func(_ ids.AggID) eventsourcing.Kinder {
-		return &AccountCreated{}
-	})
-	c.RegisterFactory(KindMoneyDeposited, func(_ ids.AggID) eventsourcing.Kinder {
-		return &MoneyDeposited{}
-	})
-	// ... one for each kind of event
+	c.RegisterAggregate(DehydratedAccount)
+	c.RegisterEvent[*AccountCreated]()
+	c.RegisterEvent[*MoneyDeposited]()
+	c.RegisterEvent[*MoneyWithdrawn]()
+	c.RegisterEvent[*OwnerUpdated]()
 	return c
 }
 ```
+
+The kind is the one returned by `GetKind`, and the type is the one that the event handler receives. Registering a kind twice panics. To register a type under a kind that is not its own, such as the old name of an event, use `RegisterFactory`.
 
 The built-in `jsoncodec` persists events and snapshots without requiring JSON tags or serialization methods on domain types. It includes private fields such as `balance`, writes `Owner` as `owner`, and skips underscore-prefixed fields such as `_reg`. Keep runtime-only state out of snapshots by following that convention. These rules are private to the codec and do not change how the rest of the program encodes JSON.
 
@@ -378,7 +375,21 @@ Events already published to a message bus are not changed. A bus with a retentio
 
 As an application evolves, its events change. There are two ways of dealing with the events already stored.
 
-**Upcasting** converts an event to its current version when it is read, leaving the stored event untouched. Register an upcaster for the old kind with the `RegisterUpcaster` method of the codec. Upcasters are chained until a kind without an upcaster is reached. Example: [test/aggregatev2.go](./test/aggregatev2.go).
+**Upcasting** converts an event to its current version when it is read, leaving the stored event untouched. Register the old and the new events in the codec, and the function that converts one into the other. Upcasters are chained until a kind without an upcaster is reached. Snapshots of an old aggregate are converted in the same way.
+
+```go
+c.RegisterEvent[*AccountCreated]()
+c.RegisterEvent[*AccountCreatedV2]()
+c.Upcast(func(old *AccountCreated) (*AccountCreatedV2, error) {
+	owner, err := toNameVO(old.Owner)
+	if err != nil {
+		return nil, err
+	}
+	return &AccountCreatedV2{Money: old.Money, Owner: owner}, nil
+})
+```
+
+The full example is in [test/aggregatev2.go](./test/aggregatev2.go).
 
 **Migration** rewrites the stream, following the [copy-and-replace](https://leanpub.com/esversioning/read#leanpub-auto-copy-and-replace) pattern. For every aggregate with events of the given kinds, the handler receives all of its events and returns the ones that replace them. In one transaction, the old events are marked with the revision of the migration, becoming invisible, and the new ones are appended, flagged as migrated and saved under the target aggregate kind.
 

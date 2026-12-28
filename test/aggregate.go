@@ -59,21 +59,11 @@ func (e *OwnerUpdated) GetKind() eventsourcing.Kind {
 
 func NewJSONCodec() *jsoncodec.Codec[ids.AggID] {
 	c := jsoncodec.New[ids.AggID]()
-	c.RegisterFactory(KindAccount, func(id ids.AggID) eventsourcing.Kinder {
-		return DehydratedAccount(id)
-	})
-	c.RegisterFactory(KindAccountCreated, func(_ ids.AggID) eventsourcing.Kinder {
-		return &AccountCreated{}
-	})
-	c.RegisterFactory(KindMoneyDeposited, func(_ ids.AggID) eventsourcing.Kinder {
-		return &MoneyDeposited{}
-	})
-	c.RegisterFactory(KindMoneyWithdrawn, func(_ ids.AggID) eventsourcing.Kinder {
-		return &MoneyWithdrawn{}
-	})
-	c.RegisterFactory(KindOwnerUpdated, func(_ ids.AggID) eventsourcing.Kinder {
-		return &OwnerUpdated{}
-	})
+	c.RegisterAggregate(DehydratedAccount)
+	c.RegisterEvent[*AccountCreated]()
+	c.RegisterEvent[*MoneyDeposited]()
+	c.RegisterEvent[*MoneyWithdrawn]()
+	c.RegisterEvent[*OwnerUpdated]()
 	return c
 }
 
