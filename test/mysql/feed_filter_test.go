@@ -53,6 +53,7 @@ func TestFeedWithFilter(t *testing.T) {
 		},
 		test.NewMockSink(data, 1, 1, 1),
 		mysql.WithFeedEventsTable[ids.AggID](eventsTable),
+		mysql.WithFlavour[ids.AggID](Flavour()),
 		mysql.WithFilter[ids.AggID](&filter),
 	)
 	require.NoError(t, err)

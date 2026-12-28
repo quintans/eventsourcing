@@ -752,7 +752,9 @@ Unit tests need nothing else. The other suites start their dependencies in Docke
 | Consul | `go test -tags consul -race ./...` |
 | Kafka and NATS, end to end | `go test -tags integration -race ./...` |
 
-With [Task](https://taskfile.dev): `task test`, `task test-pg`, `task test-mysql`, `task test-mongo`, `task test-redis`, `task test-consul`, `task test-integration`, or `task test-all`.
+The MySQL suite runs on MariaDB. To run it on MySQL, set the image: `MYSQL_TEST_IMAGE=mysql:8.4 go test -tags mysql -race ./...`.
+
+With [Task](https://taskfile.dev): `task test`, `task test-pg`, `task test-mysql`, `task test-mysql8`, `task test-mongo`, `task test-redis`, `task test-consul`, `task test-integration`, or `task test-all`.
 
 [GitHub Actions](.github/workflows/ci.yml) runs all the suites on every pull request and on every push to `master`.
 

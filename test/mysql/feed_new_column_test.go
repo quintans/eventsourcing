@@ -51,6 +51,7 @@ func TestFeedReadsRowsFromBeforeAColumnWasAdded(t *testing.T) {
 		},
 		test.NewMockSink(f.data, 1, 1, 1),
 		mysql.WithFeedEventsTable[ids.AggID](eventsTable),
+		mysql.WithFlavour[ids.AggID](Flavour()),
 	)
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())

@@ -69,6 +69,7 @@ func startFeed(t *testing.T, ctx context.Context) feedFixture {
 		},
 		test.NewMockSink(f.data, 1, 1, 1),
 		mysql.WithFeedEventsTable[ids.AggID](eventsTable),
+		mysql.WithFlavour[ids.AggID](Flavour()),
 		mysql.WithBackoffMaxElapsedTime[ids.AggID](30*time.Second),
 	)
 	require.NoError(t, err)
