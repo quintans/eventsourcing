@@ -5,6 +5,7 @@ import (
 	goenc "encoding"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"time"
 
@@ -53,6 +54,9 @@ type IDPt[T ID] interface {
 type Aggregater[K ID] interface {
 	Kinder
 	GetID() K
+	// PendingEvents returns the events to be saved, without clearing them.
+	PendingEvents() []Eventer
+	// PopEvents returns the events to be saved and clears them. It is called after they are saved.
 	PopEvents() []Eventer
 	HandleEvent(Eventer) error
 }
@@ -182,7 +186,8 @@ type EventStorer[T Aggregater[K], K ID] interface {
 }
 
 type EsOptions struct {
-	snapshotThreshold uint32
+	snapshotThreshold    uint32
+	snapshotErrorHandler func(context.Context, error)
 }
 
 type EsOption func(*EsOptions)
@@ -193,11 +198,29 @@ func EsSnapshotThreshold(threshold uint32) EsOption {
 	}
 }
 
+// EsSnapshotErrorHandler sets the function that receives the errors of saving a snapshot.
+// By default they are logged with the default slog logger.
+//
+// The events are already saved when a snapshot fails, so Create and Update do not return its error.
+// The handler is called synchronously and must support concurrent calls.
+func EsSnapshotErrorHandler(handler func(ctx context.Context, err error)) EsOption {
+	return func(opts *EsOptions) {
+		if handler != nil {
+			opts.snapshotErrorHandler = handler
+		}
+	}
+}
+
+func logSnapshotError(ctx context.Context, err error) {
+	slog.WarnContext(ctx, "Failed to save snapshot", "error", err)
+}
+
 // EventStore represents the event store
 type EventStore[T Aggregater[K], K ID, PK IDPt[K]] struct {
-	store             EsRepository[K]
-	snapshotThreshold uint32
-	codec             Codec[K]
+	store                EsRepository[K]
+	snapshotThreshold    uint32
+	snapshotErrorHandler func(context.Context, error)
+	codec                Codec[K]
 }
 
 // NewEventStore creates a new instance of ESPostgreSQL
@@ -208,7 +231,8 @@ func NewEventStore[T Aggregater[K], K ID, PK IDPt[K]](repo EsRepository[K], code
 	}
 
 	opt := &EsOptions{
-		snapshotThreshold: 0,
+		snapshotThreshold:    0,
+		snapshotErrorHandler: logSnapshotError,
 	}
 	for _, f := range options {
 		f(opt)
@@ -219,6 +243,7 @@ func NewEventStore[T Aggregater[K], K ID, PK IDPt[K]](repo EsRepository[K], code
 	}
 
 	es.snapshotThreshold = opt.snapshotThreshold
+	es.snapshotErrorHandler = opt.snapshotErrorHandler
 
 	return es, nil
 }
@@ -337,7 +362,8 @@ func (es EventStore[T, K, PK]) RehydrateEvent(kind Kind, body []byte) (Kinder, e
 	return e, nil
 }
 
-// Create saves the events of the aggregater into the event store
+// Create saves the events of the aggregater into the event store.
+// If it fails, the aggregate keeps its events and Create can be called again with it.
 func (es EventStore[T, K, PK]) Create(ctx context.Context, aggregate T) (err error) {
 	return es.save(ctx, aggregate, 0, time.Now(), 0)
 }
@@ -349,7 +375,7 @@ func (es EventStore[T, K, PK]) save(
 	updatedAt time.Time,
 	eventsCounter uint32,
 ) (err error) {
-	events := aggregate.PopEvents()
+	events := aggregate.PendingEvents()
 	eventsLen := len(events)
 	if eventsLen == 0 {
 		return nil
@@ -384,29 +410,34 @@ func (es EventStore[T, K, PK]) save(
 	if err != nil {
 		return err
 	}
+	// only now, so that a failed save can be retried with the same aggregate
+	aggregate.PopEvents()
 
 	if es.store.IsSnapshotEnabled() && es.snapshotThreshold > 0 && (eventsCounter+uint32(eventsLen)) >= es.snapshotThreshold {
-		body, err := es.codec.Encode(aggregate)
+		err := es.saveSnapshot(ctx, aggregate, id, lastVersion, now)
 		if err != nil {
-			return faults.Errorf("Failed to create serialize snapshot: %w", err)
-		}
-
-		snap := &Snapshot[K]{
-			ID:               id,
-			AggregateID:      aggregate.GetID(),
-			AggregateVersion: lastVersion,
-			AggregateKind:    tName,
-			Body:             body,
-			CreatedAt:        now,
-		}
-
-		err = es.store.SaveSnapshot(ctx, snap)
-		if err != nil {
-			return err
+			// The events are saved. Returning the error would make the caller repeat the change.
+			es.snapshotErrorHandler(ctx, faults.Errorf("saving snapshot of aggregate '%s': %w", aggregate.GetID(), err))
 		}
 	}
 
 	return nil
+}
+
+func (es EventStore[T, K, PK]) saveSnapshot(ctx context.Context, aggregate T, id eventid.EventID, version uint32, createdAt time.Time) error {
+	body, err := es.codec.Encode(aggregate)
+	if err != nil {
+		return faults.Errorf("encoding snapshot: %w", err)
+	}
+
+	return es.store.SaveSnapshot(ctx, &Snapshot[K]{
+		ID:               id,
+		AggregateID:      aggregate.GetID(),
+		AggregateVersion: version,
+		AggregateKind:    aggregate.GetKind(),
+		Body:             body,
+		CreatedAt:        createdAt,
+	})
 }
 
 type ForgetRequest[K ID] struct {

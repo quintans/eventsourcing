@@ -20,6 +20,8 @@ type memRepo struct {
 	snaps     map[ids.AggID][]eventsourcing.Snapshot[ids.AggID]
 	// afterVersions records the versions that the events were asked from
 	afterVersions []int
+	// errors to fail with
+	saveErr, snapErr error
 }
 
 func newMemRepo(snapshots bool) *memRepo {
@@ -31,6 +33,9 @@ func newMemRepo(snapshots bool) *memRepo {
 }
 
 func (r *memRepo) SaveEvent(_ context.Context, rec *eventsourcing.EventRecord[ids.AggID]) (eventid.EventID, uint32, error) {
+	if r.saveErr != nil {
+		return eventid.Zero, 0, r.saveErr
+	}
 	stream := r.events[rec.AggregateID]
 	if int(rec.Version) != len(stream) {
 		return eventid.Zero, 0, eventsourcing.ErrConcurrentModification
@@ -67,6 +72,9 @@ func (r *memRepo) IsSnapshotEnabled() bool {
 }
 
 func (r *memRepo) SaveSnapshot(_ context.Context, snap *eventsourcing.Snapshot[ids.AggID]) error {
+	if r.snapErr != nil {
+		return r.snapErr
+	}
 	r.snaps[snap.AggregateID] = append(r.snaps[snap.AggregateID], *snap)
 	return nil
 }
@@ -240,6 +248,63 @@ func TestSnapshots(t *testing.T) {
 	// and it can still be changed
 	require.NoError(t, es.Update(t.Context(), id, deposit(4)))
 	require.Equal(t, uint32(6), repo.events[id][5].AggregateVersion)
+}
+
+func TestAFailedCreateCanBeRetried(t *testing.T) {
+	repo := newMemRepo(false)
+	es := newAccountStore(t, repo)
+	acc, err := test.NewAccount("Paulo", 100)
+	require.NoError(t, err)
+	require.NoError(t, acc.Deposit(10))
+
+	repo.saveErr = errors.New("connection lost")
+	require.ErrorIs(t, es.Create(t.Context(), acc), repo.saveErr)
+	require.Len(t, acc.PendingEvents(), 2, "the events are kept")
+
+	repo.saveErr = nil
+	require.NoError(t, es.Create(t.Context(), acc))
+	require.Len(t, repo.events[acc.GetID()], 2)
+	require.Empty(t, acc.PendingEvents(), "the events are cleared once saved")
+
+	saved, err := es.Retrieve(t.Context(), acc.GetID())
+	require.NoError(t, err)
+	require.Equal(t, int64(110), saved.Balance())
+}
+
+// The events are already saved, so an error would make the caller repeat the change.
+func TestAFailedSnapshotDoesNotFailTheSave(t *testing.T) {
+	repo := newMemRepo(true)
+	repo.snapErr = errors.New("snapshots unavailable")
+	var reported []error
+	es := newAccountStore(t, repo,
+		eventsourcing.EsSnapshotThreshold(2),
+		eventsourcing.EsSnapshotErrorHandler(func(_ context.Context, err error) {
+			reported = append(reported, err)
+		}),
+	)
+
+	id := createAccount(t, es)
+	require.NoError(t, es.Update(t.Context(), id, deposit(5)))
+	require.Len(t, repo.events[id], 3)
+	require.Len(t, reported, 2)
+	require.ErrorIs(t, reported[0], repo.snapErr)
+	require.ErrorContains(t, reported[0], id.String())
+
+	// the next change tries again
+	repo.snapErr = nil
+	require.NoError(t, es.Update(t.Context(), id, deposit(1)))
+	require.Len(t, repo.snaps[id], 1)
+	require.Equal(t, uint32(4), repo.snaps[id][0].AggregateVersion)
+	require.Len(t, reported, 2)
+}
+
+func TestAFailedSnapshotWithoutAHandlerDoesNotFailTheSave(t *testing.T) {
+	repo := newMemRepo(true)
+	repo.snapErr = errors.New("snapshots unavailable")
+	es := newAccountStore(t, repo, eventsourcing.EsSnapshotThreshold(2))
+
+	id := createAccount(t, es)
+	require.Len(t, repo.events[id], 2)
 }
 
 func TestSnapshotThresholdNeedsARepositoryWithSnapshots(t *testing.T) {
