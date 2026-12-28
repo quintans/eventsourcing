@@ -1,6 +1,6 @@
 # From the replay to the message bus without losing events
 
-Status: proposal. Nothing here is implemented.
+Status: step 1 of the [plan](#plan) is implemented. The rest is a proposal.
 
 ## Summary
 
@@ -37,6 +37,8 @@ All of these were reproduced: 1 to 4 with the code of the projections and a simu
 | 7 | A partition is added to the topic of a running projection | The messages published to it before the projection notices are lost |
 
 6 and 7 have the same cause: the default of the Kafka client for a missing or invalid offset is the newest message.
+
+Step 1 of the plan fixed 4 and 7. In 6, only the messages that the bus already removed are lost.
 
 ## Proposal
 
@@ -156,7 +158,7 @@ The position is saved in the same `KVStore` as the resume tokens, under `<projec
 
 Each step is a pull request that is useful without the next ones.
 
-1. **Fixes that do not need the design.** Retry the handler during a replay (4). Use the oldest message when Kafka has no valid offset, which fixes 7 and avoids the worst of 6.
+1. **Fixes that do not need the design** (done). Retry the handler during a replay (4). Use the oldest message when Kafka has no valid offset, which fixes 7 and avoids the worst of 6.
 2. **The handoff**, in the projector, Kafka and NATS (1, 2, 3 and 5).
 3. **Recovering from messages lost after the switch** (6).
 

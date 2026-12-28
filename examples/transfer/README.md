@@ -29,7 +29,7 @@ An example of a process manager. It moves money between two accounts, which are 
 - **Every change has an [idempotency key](../../README.md#idempotent-changes)**, with the transfer and the step. An event delivered twice does not debit twice. The key does not use the ID of the event, because an event that is replaced by a [migration](../../README.md#event-migration) is delivered again with another ID.
 - **A refusal is an event, not an error.** The process has to know about it, and it has to be the same answer in every repetition. With an error, a repetition could find enough money and debit an account of a transfer that already failed.
 - **An error means "try again".** The event is delivered again, and the ones after it wait. What can never succeed must not be an error in the handler. This is why `Request` checks that both accounts exist.
-- **Version conflicts are retried in the handler.** An error stops a projection that is catching up.
+- **Version conflicts are retried in the handler.** They are solved right away, while an error makes the events that follow wait longer.
 - **Discriminators and [metadata](../../README.md#event-metadata) are passed on.** What the process saves belongs to the same tenant and request, and `causation_id` has the ID of the event that caused it.
 
 ## Running it

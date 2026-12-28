@@ -109,6 +109,7 @@ type recordingProjection struct {
 
 	mu       sync.Mutex
 	messages []Message[ulid.ULID]
+	failed   int
 }
 
 func (*recordingProjection) Name() string                     { return "balances" }
@@ -119,10 +120,23 @@ func (p *recordingProjection) Handle(_ context.Context, m Message[ulid.ULID]) er
 	defer p.mu.Unlock()
 
 	if m.Message.ID == p.failOn {
+		p.failed++
 		return errors.New("read model is down")
 	}
 	p.messages = append(p.messages, m)
 	return nil
+}
+
+func (p *recordingProjection) setFailOn(id eventid.EventID) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.failOn = id
+}
+
+func (p *recordingProjection) failures() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.failed
 }
 
 func (p *recordingProjection) handled() []Message[ulid.ULID] {
@@ -352,8 +366,41 @@ func TestProjectReplaysAfterBeingStoppedForTooLong(t *testing.T) {
 	require.Equal(t, repo.events[5].ID, handled[1].Message.ID)
 }
 
-// If the replay fails, the projection does not go live, and the next start resumes from the last saved position.
-func TestProjectDoesNotGoLiveWhenTheReplayFails(t *testing.T) {
+// An event that fails is tried again, and the ones after it wait.
+func TestProjectRetriesTheHandlerDuringTheReplay(t *testing.T) {
+	repo := newHistoryRepo(5)
+	consumer := newLiveConsumer()
+	proj := &recordingProjection{failOn: repo.events[3].ID}
+
+	projector := Project(quiet, nil, repo, consumer, proj, &tokenStore{}, 1)
+	_, err := projector.Start(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() { projector.Stop(context.Background()) })
+
+	require.Eventually(t, func() bool { return proj.failures() >= 2 }, 5*time.Second, 10*time.Millisecond)
+	require.True(t, projector.IsRunning())
+	require.Len(t, proj.handled(), 3)
+	select {
+	case <-consumer.started:
+		require.Fail(t, "the consumer must not start before the replay ends")
+	default:
+	}
+
+	proj.setFailOn(eventid.Zero)
+	consumer.waitStarted(t)
+
+	var got, want []eventid.EventID
+	for _, m := range proj.handled() {
+		got = append(got, m.Message.ID)
+	}
+	for _, e := range repo.events {
+		want = append(want, e.ID)
+	}
+	require.Equal(t, want, got)
+}
+
+// If the worker is stopped while an event is failing, the next start resumes from the last saved position.
+func TestProjectStoppedWhileTheHandlerFails(t *testing.T) {
 	repo := newHistoryRepo(5)
 	consumer := newLiveConsumer()
 	proj := &recordingProjection{failOn: repo.events[3].ID}
@@ -362,12 +409,19 @@ func TestProjectDoesNotGoLiveWhenTheReplayFails(t *testing.T) {
 	projector := Project(quiet, nil, repo, consumer, proj, tokens, 1)
 	_, err := projector.Start(t.Context())
 	require.NoError(t, err)
+	require.Eventually(t, func() bool { return proj.failures() > 0 }, 5*time.Second, 10*time.Millisecond)
+	projector.Stop(context.Background())
 
-	// the worker stops by itself
-	require.Eventually(t, func() bool { return !projector.IsRunning() }, 5*time.Second, 10*time.Millisecond)
+	// it stops trying, and does not go live
+	var failures int
+	require.Eventually(t, func() bool {
+		before := failures
+		failures = proj.failures()
+		return before == failures
+	}, 5*time.Second, 500*time.Millisecond)
 	select {
 	case <-consumer.started:
-		require.Fail(t, "the consumer must not start after a failed replay")
+		require.Fail(t, "the consumer must not start after an interrupted replay")
 	default:
 	}
 	require.Len(t, proj.handled(), 3)
@@ -380,17 +434,13 @@ func TestProjectDoesNotGoLiveWhenTheReplayFails(t *testing.T) {
 	require.False(t, token.Done)
 	require.Equal(t, repo.events[0].ID, token.EventID)
 
-	proj.mu.Lock()
-	proj.failOn = eventid.Zero
-	proj.messages = nil
-	proj.mu.Unlock()
-
+	proj.setFailOn(eventid.Zero)
 	_, err = projector.Start(t.Context())
 	require.NoError(t, err)
 	t.Cleanup(func() { projector.Stop(context.Background()) })
 	consumer.waitStarted(t)
 
-	handled := proj.handled()
+	handled := proj.handled()[3:]
 	require.Len(t, handled, 4)
 	require.Equal(t, repo.events[1].ID, handled[0].Message.ID)
 }
