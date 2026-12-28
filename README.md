@@ -1,5 +1,7 @@
 # Event Sourcing
 
+[![CI](https://github.com/quintans/eventsourcing/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/quintans/eventsourcing/actions/workflows/ci.yml)
+
 An event sourcing library that uses a database as the event store, with the infrastructure to stream events to a message bus and build projections (CQRS).
 
 ## Introduction
@@ -721,6 +723,8 @@ Unit tests need nothing else. The other suites start their dependencies in Docke
 | Kafka and NATS, end to end | `go test -tags integration -race ./...` |
 
 With [Task](https://taskfile.dev): `task test`, `task test-pg`, `task test-mysql`, `task test-mongo`, `task test-redis`, `task test-consul`, `task test-integration`, or `task test-all`.
+
+[GitHub Actions](.github/workflows/ci.yml) runs all the suites on every pull request and on every push to `master`.
 
 ## Upgrading
 
