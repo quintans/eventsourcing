@@ -170,6 +170,8 @@ forwarder := worker.EventForwarder(logger, "accounts-forwarder", nil, feed.Run)
 worker.RunSingleBalancer(ctx, logger, forwarder, 5*time.Second)
 ```
 
+The MySQL feed reads the binlog as a replica of MariaDB by default. If the server is MySQL, add the option `mysql.WithFlavour[ids.AggID]("mysql")` to `NewFeed`, so that it uses the replication settings of MySQL.
+
 ### Projection
 
 A projection handles the events, coming first from the event store during the catchup and then from the message bus.
