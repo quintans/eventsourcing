@@ -2,6 +2,7 @@ package test
 
 import (
 	"github.com/quintans/eventsourcing/encoding/jsoncodec"
+	"github.com/quintans/eventsourcing/util"
 	"github.com/quintans/eventsourcing/util/ids"
 
 	"github.com/quintans/eventsourcing"
@@ -85,6 +86,20 @@ func NewAccount(owner string, money int64) (*Account, error) {
 		return nil, err
 	}
 	return a, nil
+}
+
+// NewAccountInSplit creates an account with an ID that belongs to the split. The IDs are random, so a test
+// that selects events by split cannot rely on having some in each one.
+func NewAccountInSplit(owner string, money int64, split, splits uint32) (*Account, error) {
+	for {
+		acc, err := NewAccount(owner, money)
+		if err != nil {
+			return nil, err
+		}
+		if util.CalcPartition(uint32(util.HashToInt(acc.GetID().String())), splits) == split {
+			return acc, nil
+		}
+	}
 }
 
 func DehydratedAccount(id ids.AggID) *Account {
