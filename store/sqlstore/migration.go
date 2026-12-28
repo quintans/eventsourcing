@@ -33,7 +33,7 @@ func (r *Repository[K, PK]) MigrateInPlaceCopyReplace(
 		return faults.New("if snapshot threshold is greater than zero then aggregate factory, rehydrate function and codec must be defined.")
 	}
 
-	if err := r.checkDiscriminatorColumns(ctx); err != nil {
+	if err := r.CheckDiscriminatorColumns(ctx); err != nil {
 		return err
 	}
 
@@ -77,9 +77,9 @@ func (r *Repository[K, PK]) MigrateInPlaceCopyReplace(
 	}
 }
 
-// checkDiscriminatorColumns fails if the events table has discriminators that were not declared in this repository.
+// CheckDiscriminatorColumns fails if the events table has discriminators that were not declared in this repository.
 // They are not read, so the new events would lose them.
-func (r *Repository[K, PK]) checkDiscriminatorColumns(ctx context.Context) error {
+func (r *Repository[K, PK]) CheckDiscriminatorColumns(ctx context.Context) error {
 	rows, err := r.Session(ctx).QueryxContext(ctx, fmt.Sprintf("SELECT * FROM %s WHERE 1 = 0", r.cfg.EventsTable))
 	if err != nil {
 		return faults.Errorf("querying the columns of the events table: %w", err)
