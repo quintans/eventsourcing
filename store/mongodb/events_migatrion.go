@@ -149,7 +149,8 @@ func (r *EsRepository[K, PK]) saveMigration(
 	revision int,
 ) error {
 	version := last.AggregateVersion
-	gen := eventid.NewGenerator(last.CreatedAt)
+	// the ID can be later than CreatedAt
+	gen := eventid.NewGenerator(last.ID.Time())
 
 	return r.WithTx(ctx, func(ctx context.Context) error {
 		// invalidate event, making sure that no other event was added in the meantime

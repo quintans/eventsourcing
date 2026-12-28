@@ -110,7 +110,8 @@ func (r *Repository[K, PK]) saveMigration(
 	revision int,
 ) error {
 	version := last.AggregateVersion
-	gen := eventid.NewGenerator(last.CreatedAt)
+	// the ID can be later than CreatedAt
+	gen := eventid.NewGenerator(last.ID.Time())
 	aggID := last.AggregateID.String()
 	aggIDHash := util.Int32ring(last.AggregateIDHash)
 

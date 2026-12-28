@@ -318,11 +318,12 @@ func (es EventStore[T, K, PK]) retrieve(ctx context.Context, aggregateID K) (T, 
 	}
 
 	var aggregateVersion uint32
+	// The time in the ID of the last event, which can be later than its CreatedAt. The next IDs must come after it.
 	var updatedAt time.Time
 	afterVersion := -1
 	if ok {
 		aggregateVersion = snap.AggregateVersion
-		updatedAt = snap.CreatedAt
+		updatedAt = snap.ID.Time()
 		afterVersion = int(snap.AggregateVersion)
 	}
 
@@ -347,7 +348,7 @@ func (es EventStore[T, K, PK]) retrieve(ctx context.Context, aggregateID K) (T, 
 			}
 		}
 		aggregateVersion = event.AggregateVersion
-		updatedAt = event.CreatedAt
+		updatedAt = event.ID.Time()
 		eventsCounter++
 	}
 
