@@ -437,6 +437,10 @@ To avoid duplication and **keep the order of events** we can have only one activ
 
 A feed saves its position in the change stream after each event it forwards, and resumes from it after a restart. If the connection to the database is lost, it reconnects and resumes. If it cannot reconnect within its backoff time (10s by default), it stops with an error, so that its worker can release the lock and be started again. Delivery is at least once: after a failure, the events of the last transaction can be forwarded again.
 
+The PostgreSQL feed reads from a replication slot, which only has the events saved after its creation. If the slot does not exist, because it is the first run or because it was dropped, the feed first forwards the stored events that are missing, and then creates the slot. It starts one minute before the last forwarded event (`postgresql.WithFeedSafetyMargin`), so recent events can be forwarded again. This needs PostgreSQL 12 or later, one more free slot than the ones in use (`max_replication_slots`), and a user that can select from the events table.
+
+If the server invalidated the slot, because of `max_slot_wal_keep_size`, the feed stops with an error. Drop the slot, with `pg_drop_replication_slot`, and the feed recovers in its next run.
+
 #### Rebuilding a projection
 
 If a projection needs to be rebuilt, due to a breaking change, the best strategy is to create a **new** projection, replay all events, and switch to it when the catchup is done. This way there is never downtime for a projection.
@@ -702,3 +706,4 @@ Breaking changes in the latest revision:
 - `projection.PartitionedWorkers` lost its unused `splitIds` parameter.
 - The PostgreSQL and MySQL stores share their logic in `store/sqlstore`. Their `Event`, `Snapshot` and `OutboxRepository` types are aliases of the ones in that package.
 - `jsoncodec` no longer changes the global jsoniter configuration.
+- **The PostgreSQL feed forwards the stored events when its replication slot is missing**, including all the existing events on its first run. It needs PostgreSQL 12 or later and select permission on the events table. Its resume tokens now include an event ID. Tokens saved by older releases are accepted, but if the slot is missing all the events are forwarded again. An older release cannot read the new tokens.

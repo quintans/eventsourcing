@@ -21,18 +21,32 @@ import (
 	"github.com/quintans/eventsourcing/eventid"
 	"github.com/quintans/eventsourcing/sink"
 	"github.com/quintans/eventsourcing/store"
+	"github.com/quintans/eventsourcing/store/sqlstore"
 )
 
 const (
-	defaultSlotName = "events_pub"
-	outputPlugin    = "pgoutput"
+	defaultSlotName     = "events_pub"
+	defaultSafetyMargin = time.Minute
+	outputPlugin        = "pgoutput"
 )
 
 type FeedOption[K eventsourcing.ID, PK eventsourcing.IDPt[K]] func(*Feed[K, PK])
 
 func WithFeedEventsTable[K eventsourcing.ID, PK eventsourcing.IDPt[K]](eventsTable string) FeedOption[K, PK] {
 	return func(p *Feed[K, PK]) {
+		p.eventsTable = eventsTable
 		p.publicationName = fmt.Sprintf("%s_pub", eventsTable)
+	}
+}
+
+// WithFeedSafetyMargin sets how far before the last forwarded event the feed starts reading the stored events,
+// when its replication slot is missing. The default is one minute.
+//
+// Events do not commit in the order of their IDs. One that took longer than this to commit can be missed
+// if the slot is lost. The events inside the margin are forwarded again.
+func WithFeedSafetyMargin[K eventsourcing.ID, PK eventsourcing.IDPt[K]](margin time.Duration) FeedOption[K, PK] {
+	return func(p *Feed[K, PK]) {
+		p.safetyMargin = margin
 	}
 }
 
@@ -50,15 +64,22 @@ func WithFeedFilter[K eventsourcing.ID, PK eventsourcing.IDPt[K]](filter *store.
 
 type Feed[K eventsourcing.ID, PK eventsourcing.IDPt[K]] struct {
 	dburl                 string
+	eventsTable           string
 	publicationName       string
 	slotIndex             int
 	totalSlots            int
 	backoffMaxElapsedTime time.Duration
+	safetyMargin          time.Duration
 	sinker                sink.Sinker[K]
 	filter                *store.Filter
 }
 
-// NewFeed creates a new Postgresql 10+ logic replication feed.
+// NewFeed creates a new Postgresql 12+ logic replication feed.
+//
+// If its replication slot does not exist, because it is the first run or because the slot was dropped,
+// the feed forwards the stored events that were not forwarded yet, and then creates the slot. For that,
+// the user of the connection must be able to select from the events table, and the server needs one more free slot.
+//
 // slotIndex is the index of this feed in a group of feeds. Its value should be between 1 and totalSlots.
 // slotIndex=1 has a special maintenance behaviour of dropping any slot above totalSlots.
 func NewFeed[K eventsourcing.ID, PK eventsourcing.IDPt[K]](connString string, slotIndex, totalSlots int, sinker sink.Sinker[K], options ...FeedOption[K, PK]) (Feed[K, PK], error) {
@@ -67,15 +88,20 @@ func NewFeed[K eventsourcing.ID, PK eventsourcing.IDPt[K]](connString string, sl
 	}
 	f := Feed[K, PK]{
 		dburl:                 connString,
+		eventsTable:           sqlstore.DefaultEventsTable,
 		publicationName:       defaultSlotName,
 		slotIndex:             slotIndex,
 		totalSlots:            totalSlots,
 		backoffMaxElapsedTime: 10 * time.Second,
+		safetyMargin:          defaultSafetyMargin,
 		sinker:                sinker,
 	}
 
 	for _, o := range options {
 		o(&f)
+	}
+	if f.safetyMargin < 0 {
+		return Feed[K, PK]{}, faults.Errorf("the safety margin cannot be negative, got %s", f.safetyMargin)
 	}
 
 	return f, nil
@@ -92,17 +118,17 @@ func NewFeed[K eventsourcing.ID, PK eventsourcing.IDPt[K]](connString string, sl
 //
 // https://github.com/jackc/pglogrepl/blob/master/example/pglogrepl_demo/main.go
 func (f *Feed[K, PK]) Run(ctx context.Context) error {
-	var clientXLogPos pglogrepl.LSN // from the last position
+	var pos position
 	err := f.sinker.ResumeTokens(ctx, func(resumeToken encoding.Base64) error {
-		xLogPos, err := pglogrepl.ParseLSN(resumeToken.AsString())
+		p, err := parsePosition(resumeToken.AsString())
 		if err != nil {
-			return faults.Errorf("ParseLSN failed: %w", err)
+			return err
 		}
 
-		// looking for the highest sequence in all partitions.
+		// looking for the furthest position in all partitions.
 		// Sending a message to partitions is done synchronously and in order, so we should start from the last successful sent message.
-		if xLogPos > clientXLogPos {
-			clientXLogPos = xLogPos
+		if p.after(pos) {
+			pos = p
 		}
 		return nil
 	})
@@ -114,7 +140,7 @@ func (f *Feed[K, PK]) Run(ctx context.Context) error {
 	b.MaxElapsedTime = f.backoffMaxElapsedTime
 
 	return backoff.Retry(func() error {
-		err := f.stream(ctx, &clientXLogPos, b)
+		err := f.stream(ctx, &pos, b)
 		if err != nil && ctx.Err() != nil {
 			return backoff.Permanent(err)
 		}
@@ -122,8 +148,8 @@ func (f *Feed[K, PK]) Run(ctx context.Context) error {
 	}, b)
 }
 
-// stream connects and forwards the transactions committed after clientXLogPos, keeping it up to date.
-func (f *Feed[K, PK]) stream(ctx context.Context, clientXLogPos *pglogrepl.LSN, b *backoff.ExponentialBackOff) error {
+// stream connects and forwards the transactions committed after pos, keeping it up to date.
+func (f *Feed[K, PK]) stream(ctx context.Context, pos *position, b *backoff.ExponentialBackOff) error {
 	conn, err := pgconn.Connect(ctx, f.dburl)
 	if err != nil {
 		return faults.Errorf("failed to connect to PostgreSQL server: %w", err)
@@ -140,14 +166,13 @@ func (f *Feed[K, PK]) stream(ctx context.Context, clientXLogPos *pglogrepl.LSN, 
 
 	slotName := f.publicationName + "_" + strconv.Itoa(f.slotIndex)
 	if !listSlots[slotName] {
-		_, err = pglogrepl.CreateReplicationSlot(ctx, conn, slotName, outputPlugin, pglogrepl.CreateReplicationSlotOptions{Temporary: false})
-		if err != nil {
-			return faults.Errorf("CreateReplicationSlot failed: %w", err)
+		if err = f.createSlot(ctx, conn, slotName, pos, b); err != nil {
+			return err
 		}
 	}
 
 	pluginArguments := []string{"proto_version '1'", fmt.Sprintf("publication_names '%s'", f.publicationName)}
-	if err = pglogrepl.StartReplication(ctx, conn, slotName, *clientXLogPos, pglogrepl.StartReplicationOptions{PluginArgs: pluginArguments}); err != nil {
+	if err = pglogrepl.StartReplication(ctx, conn, slotName, pos.lsn, pglogrepl.StartReplicationOptions{PluginArgs: pluginArguments}); err != nil {
 		return faults.Errorf("StartReplication failed: %w", err)
 	}
 
@@ -163,7 +188,7 @@ func (f *Feed[K, PK]) stream(ctx context.Context, clientXLogPos *pglogrepl.LSN, 
 
 	for {
 		if time.Now().After(nextStandbyMessageDeadline) {
-			err = pglogrepl.SendStandbyStatusUpdate(ctx, conn, pglogrepl.StandbyStatusUpdate{WALWritePosition: *clientXLogPos})
+			err = pglogrepl.SendStandbyStatusUpdate(ctx, conn, pglogrepl.StandbyStatusUpdate{WALWritePosition: pos.lsn})
 			if err != nil {
 				return faults.Errorf("SendStandbyStatusUpdate failed: %w", err)
 			}
@@ -196,8 +221,8 @@ func (f *Feed[K, PK]) stream(ctx context.Context, clientXLogPos *pglogrepl.LSN, 
 
 				// Outside of a transaction there is nothing pending up to the position of the server,
 				// so we can acknowledge it, letting the server discard its log.
-				if !inTx && pkm.ServerWALEnd > *clientXLogPos {
-					*clientXLogPos = pkm.ServerWALEnd
+				if !inTx && pkm.ServerWALEnd > pos.lsn {
+					pos.lsn = pkm.ServerWALEnd
 				}
 
 				if pkm.ReplyRequested {
@@ -231,18 +256,22 @@ func (f *Feed[K, PK]) stream(ctx context.Context, clientXLogPos *pglogrepl.LSN, 
 						events = append(events, event)
 					}
 				case *pglogrepl.CommitMessage:
+					next := position{lsn: v.TransactionEndLSN, eventID: pos.eventID}
+					for _, event := range events {
+						next.advance(event.ID)
+					}
 					for k, event := range events {
 						// only the last event of the transaction moves the resume position
-						token := *clientXLogPos
+						token := *pos
 						if k == len(events)-1 {
-							token = v.TransactionEndLSN
+							token = next
 						}
-						err = f.sinker.Sink(context.Background(), event, sink.Meta{ResumeToken: []byte(token.String())})
+						err = f.sinker.Sink(context.Background(), event, sink.Meta{ResumeToken: token.token()})
 						if err != nil {
 							return faults.Wrap(backoff.Permanent(err))
 						}
 					}
-					*clientXLogPos = v.TransactionEndLSN
+					*pos = next
 					events = nil
 					inTx = false
 				case *pglogrepl.StreamStartMessageV2:
@@ -282,6 +311,11 @@ func (f *Feed[K, PK]) toEvent(v *pglogrepl.InsertMessageV2, relations map[uint32
 		}
 	}
 
+	return f.valuesToEvent(values)
+}
+
+// valuesToEvent converts the values of a row of the events table, by column name, into an event.
+func (f *Feed[K, PK]) valuesToEvent(values map[string]any) (*eventsourcing.Event[K], error) {
 	var id string
 	var aggregateID string
 	var aggregateIDHash int32
