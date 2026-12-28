@@ -118,8 +118,10 @@ type EsRepository[K ID] interface {
 
 // Event is the event data stored in the database
 type EventMigration struct {
-	Kind          Kind
-	Body          []byte
+	Kind Kind
+	Body []byte
+	// Discriminator is saved in the new event. To keep the one of the event being replaced, copy it.
+	// If it is nil, the one of the context or of the repository is used.
 	Discriminator Discriminator
 	// Metadata is saved in the new event. To keep the one of the event being replaced, copy it.
 	Metadata Metadata

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/quintans/faults"
@@ -30,6 +31,10 @@ func (r *Repository[K, PK]) MigrateInPlaceCopyReplace(
 	}
 	if snapshotThreshold > 0 && (rehydrateFunc == nil || codec == nil) {
 		return faults.New("if snapshot threshold is greater than zero then aggregate factory, rehydrate function and codec must be defined.")
+	}
+
+	if err := r.checkDiscriminatorColumns(ctx); err != nil {
+		return err
 	}
 
 	// a correct handler replaces every event matching the criteria, so a stream is never selected twice.
@@ -70,6 +75,31 @@ func (r *Repository[K, PK]) MigrateInPlaceCopyReplace(
 		}
 		migrated[last.AggregateID] = struct{}{}
 	}
+}
+
+// checkDiscriminatorColumns fails if the events table has discriminators that were not declared in this repository.
+// They are not read, so the new events would lose them.
+func (r *Repository[K, PK]) checkDiscriminatorColumns(ctx context.Context) error {
+	rows, err := r.Session(ctx).QueryxContext(ctx, fmt.Sprintf("SELECT * FROM %s WHERE 1 = 0", r.cfg.EventsTable))
+	if err != nil {
+		return faults.Errorf("querying the columns of the events table: %w", err)
+	}
+	defer rows.Close()
+
+	columns, err := rows.Columns()
+	if err != nil {
+		return faults.Wrap(err)
+	}
+	for _, c := range columns {
+		key, ok := strings.CutPrefix(c, store.DiscriminatorColumnPrefix)
+		if !ok {
+			continue
+		}
+		if _, ok := r.cfg.AllowedKeys[key]; !ok {
+			return faults.Errorf("the discriminator key '%s' must be declared, otherwise the migration would lose its values", key)
+		}
+	}
+	return nil
 }
 
 func (r *Repository[K, PK]) eventsForMigration(ctx context.Context, aggregateKind eventsourcing.Kind, eventTypeCriteria []eventsourcing.Kind) ([]*eventsourcing.Event[K], error) {
@@ -119,7 +149,6 @@ func (r *Repository[K, PK]) saveMigration(
 		now := time.Now().UTC()
 		// invalidate event, making sure that no other event was added in the meantime
 		version++
-		disc := r.discriminatorMerge(ctx, store.OnPersist)
 		err := r.InsertEvent(c, tx, &Event{
 			ID:               gen.NewID(),
 			AggregateID:      aggID,
@@ -128,7 +157,7 @@ func (r *Repository[K, PK]) saveMigration(
 			AggregateKind:    last.AggregateKind,
 			Kind:             eventsourcing.InvalidatedKind, // for this kind, the missing event fields do not need to be populated
 			CreatedAt:        now,
-			Discriminator:    disc,
+			Discriminator:    last.Discriminator,
 		})
 		if err != nil {
 			return err
@@ -171,8 +200,11 @@ func (r *Repository[K, PK]) saveMigration(
 		aggregateKind := util.IfZero(targetAggregateKind, last.AggregateKind)
 
 		// insert new events
+		fallback := r.discriminatorMerge(ctx, store.OnPersist)
+		var disc eventsourcing.Discriminator
 		var lastID eventid.EventID
 		for _, mig := range migration {
+			disc = store.MigrationDiscriminator(mig, fallback, r.cfg.AllowedKeys)
 			version++
 			lastID = gen.NewID()
 			event := &Event{

@@ -12,6 +12,7 @@ import (
 
 	"github.com/quintans/eventsourcing"
 	"github.com/quintans/eventsourcing/eventid"
+	"github.com/quintans/eventsourcing/store"
 	"github.com/quintans/eventsourcing/util"
 )
 
@@ -166,6 +167,7 @@ func (r *EsRepository[K, PK]) saveMigration(
 				AggregateVersion: version,
 				AggregateKind:    last.AggregateKind,
 				Kind:             eventsourcing.InvalidatedKind,
+				Discriminator:    fromDiscriminator(last.Discriminator),
 				CreatedAt:        now,
 			},
 			id,
@@ -218,9 +220,16 @@ func (r *EsRepository[K, PK]) saveMigration(
 		aggregateKind := util.IfZero(targetAggregateKind, last.AggregateKind)
 
 		// insert new events
+		fallback := r.discriminatorMerge(ctx, store.OnPersist)
+		var disc eventsourcing.Discriminator
 		var lastID eventid.EventID
 		now = time.Now()
 		for _, mig := range migration {
+			// it can have keys that were not declared in this repository, which must not be lost
+			disc = mig.Discriminator
+			if disc == nil {
+				disc = fallback
+			}
 			version++
 			lastID = gen.NewID()
 			event := &Event{
@@ -231,7 +240,7 @@ func (r *EsRepository[K, PK]) saveMigration(
 				AggregateKind:    aggregateKind,
 				Kind:             mig.Kind,
 				Body:             mig.Body,
-				Discriminator:    fromDiscriminator(r.discriminator),
+				Discriminator:    fromDiscriminator(disc),
 				Metadata:         mig.Metadata,
 				CreatedAt:        now,
 				Migrated:         true,
@@ -266,7 +275,7 @@ func (r *EsRepository[K, PK]) saveMigration(
 				StateVersion:     eventsourcing.SnapshotVersionOf(aggregate),
 				Body:             body,
 				CreatedAt:        time.Now().UTC(),
-				Discriminator:    fromDiscriminator(r.discriminator),
+				Discriminator:    fromDiscriminator(disc),
 			})
 			if err != nil {
 				return err

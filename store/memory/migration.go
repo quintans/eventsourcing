@@ -116,7 +116,7 @@ func (r *EsRepository[K]) saveMigration(
 ) error {
 	// the ID can be later than CreatedAt
 	gen := eventid.NewGenerator(last.ID.Time())
-	disc := r.discriminatorMerge(ctx, store.OnPersist)
+	fallback := r.discriminatorMerge(ctx, store.OnPersist)
 	now := time.Now()
 	version := last.AggregateVersion
 
@@ -126,13 +126,16 @@ func (r *EsRepository[K]) saveMigration(
 		e.AggregateID = last.AggregateID
 		e.AggregateIDHash = last.AggregateIDHash
 		e.AggregateVersion = version
-		e.Discriminator = disc
 		e.CreatedAt = now
 		return &record[K]{event: cloneEvent(e), migration: migration}
 	}
 
 	// marks the end of the replaced events, and is replaced with them
-	added := []*record[K]{add(eventsourcing.Event[K]{AggregateKind: last.AggregateKind, Kind: eventsourcing.InvalidatedKind}, revision)}
+	added := []*record[K]{add(eventsourcing.Event[K]{
+		AggregateKind: last.AggregateKind,
+		Kind:          eventsourcing.InvalidatedKind,
+		Discriminator: last.Discriminator,
+	}, revision)}
 	// the new events belong to the target aggregate, otherwise the stream could not be loaded as such
 	aggregateKind := util.IfZero(targetAggregateKind, last.AggregateKind)
 	for _, mig := range migration {
@@ -140,6 +143,7 @@ func (r *EsRepository[K]) saveMigration(
 			AggregateKind: aggregateKind,
 			Kind:          mig.Kind,
 			Body:          mig.Body,
+			Discriminator: store.MigrationDiscriminator(mig, fallback, r.cfg.allowedKeys),
 			Metadata:      mig.Metadata,
 			Migrated:      true,
 		}, 0))
@@ -152,7 +156,6 @@ func (r *EsRepository[K]) saveMigration(
 		if err != nil {
 			return err
 		}
-		snapshot.Discriminator = disc
 	}
 
 	r.mu.Lock()
@@ -212,5 +215,6 @@ func migrationSnapshot[K eventsourcing.ID](
 		StateVersion:     eventsourcing.SnapshotVersionOf(aggregate),
 		Body:             body,
 		CreatedAt:        last.CreatedAt,
+		Discriminator:    last.Discriminator,
 	}, nil
 }
