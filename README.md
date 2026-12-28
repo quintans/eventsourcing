@@ -429,7 +429,7 @@ This is the easiest to implement and the projection is immediately available, bu
 
 #### Migrating a consistent projection
 
-`MigrateConsistentProjection` rebuilds a consistent projection into a new table. It is only available for PostgreSQL and it is not covered by tests.
+`MigrateConsistentProjection` rebuilds a consistent projection into a new table. It is only available for PostgreSQL.
 
 Consider that we want to migrate a projection for a table called `users` that stores all users in the system.
 
@@ -441,7 +441,7 @@ Here are the steps to migrate:
 
 3) if a new aggregate is being created, we insert it both in `users` and `users2`
 
-4) finally, for each aggregate (user) in the system, we calculate the new state from all events of the aggregate, and save the result to `users2`. In each transaction which updates the state for a single aggregate, we additionally insert a **no-op** event for that aggregate with an incremented version number. This blocks the update process of any commands that might produce events for this aggregate concurrently. By inserting an event with the next version number, we ensure that we won’t miss any events during the snapshot reconstruction.
+4) finally, for each aggregate (user) in the system, we calculate the new state from all events of the aggregate, and save the result to `users2`. In each transaction which updates the state for a single aggregate, we additionally insert a **no-op** event for that aggregate with an incremented version number. This blocks the update process of any commands that might produce events for this aggregate concurrently. By inserting an event with the next version number, we ensure that we won’t miss any events during the snapshot reconstruction. The no-op event has the [discriminators](#discriminators) of the event before it, so all the discriminator keys of the events table must be declared in the repository that runs the migration.
 
 5) once this is done, we can remove any logic that updated or used `users` and drop it from the database.
 
@@ -802,6 +802,7 @@ Breaking changes in the latest revision:
 - **The events table has a new `metadata` column**, `JSONB` in PostgreSQL and `JSON` in MySQL, added when the store is created. Custom repositories have to save `EventRecord.Metadata`, and custom sink codecs have to include `Event.Metadata`.
 - **A snapshot that cannot be loaded no longer fails `Retrieve` and `Update`.** The error goes to `EsSnapshotErrorHandler`.
 - **A migration keeps the discriminators of the events**, instead of replacing them with the ones of the context or of the repository. The SQL stores refuse to migrate a table with discriminators that were not declared. See [below](#repairing-the-discriminators-lost-in-a-migration) to repair events migrated by an older release.
+- **`MigrateConsistentProjection` saves the no-op events with the discriminators of the aggregate.** Without them, an aggregate loaded by its tenant could not be updated after the migration. It also refuses a table with discriminators that were not declared. See [below](#repairing-the-no-op-events-without-discriminators) to repair the ones saved by an older release.
 - `jsoncodec` no longer changes the global jsoniter configuration.
 - **The PostgreSQL feed forwards the stored events when its replication slot is missing**, including all the existing events on its first run. It needs PostgreSQL 12 or later and select permission on the events table. Its resume tokens now include an event ID. Tokens saved by older releases are accepted, but if the slot is missing all the events are forwarded again. An older release cannot read the new tokens.
 
@@ -858,3 +859,19 @@ DELETE FROM snapshots WHERE aggregate_id IN (SELECT aggregate_id FROM events WHE
 ```
 
 The events that were already forwarded are not corrected. Rebuild the projections that select events by discriminator.
+
+### Repairing the no-op events without discriminators
+
+In older releases, the no-op events added by `MigrateConsistentProjection` had no discriminators. If an aggregate was saved with a tenant, updating it with that tenant in the context always fails with `ErrConcurrentModification`, because the no-op event is not loaded but its version is taken.
+
+This gives them the value of the event before them, for the key `tenant`. Make a backup and repeat it for each key. If the events also lost their discriminators in a [migration](#repairing-the-discriminators-lost-in-a-migration), repair that first.
+
+```sql
+-- PostgreSQL. Replace 'events' with the name of the table
+UPDATE events n SET disc_tenant = (
+	SELECT e.disc_tenant FROM events e
+	WHERE e.aggregate_id = n.aggregate_id AND e.aggregate_version < n.aggregate_version AND e.kind <> 'NoOp'
+	ORDER BY e.aggregate_version DESC LIMIT 1
+)
+WHERE n.kind = 'NoOp' AND n.disc_tenant IS NULL;
+```

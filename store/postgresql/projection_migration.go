@@ -40,7 +40,10 @@ type ProjectionMigrationStep[K eventsourcing.ID] struct {
 
 type getByIDFunc[K eventsourcing.ID] func(ctx context.Context, aggregateID string) (eventsourcing.Aggregater[K], store.AggregateMetadata[K], error)
 
-// MigrateConsistentProjection migrates a consistent projection by creating a new one
+// MigrateConsistentProjection migrates a consistent projection by creating a new one.
+//
+// It fails if the events table has discriminators that were not declared in this repository.
+// The migration runs in the background, for the aggregates of all the discriminators, and its errors are logged.
 func (r *EsRepository[K, PK]) MigrateConsistentProjection(
 	ctx context.Context,
 	logger *slog.Logger,
@@ -48,6 +51,9 @@ func (r *EsRepository[K, PK]) MigrateConsistentProjection(
 	migrater ProjectionMigrater[K],
 	getByID getByIDFunc[K],
 ) error {
+	if err := r.CheckDiscriminatorColumns(ctx); err != nil {
+		return err
+	}
 	if err := r.createMigrationTable(ctx); err != nil {
 		return err
 	}
@@ -144,7 +150,7 @@ func (r *EsRepository[K, PK]) processAggregate(
 		if err != nil {
 			return faults.Wrap(err)
 		}
-		err = r.addNoOp(c, meta)
+		err = r.addNoOp(c, tx, meta)
 		if err != nil {
 			return faults.Wrap(err)
 		}
@@ -224,19 +230,27 @@ func (r *EsRepository[K, PK]) distinctAggregates(
 	return nil
 }
 
-func (r *EsRepository[K, PK]) addNoOp(ctx context.Context, am store.AggregateMetadata[K]) error {
-	ver := am.Version + 1
+// addNoOp adds a marker event after the version that was flushed. It fails with [eventsourcing.ErrConcurrentModification]
+// if the aggregate changed in the meantime.
+func (r *EsRepository[K, PK]) addNoOp(ctx context.Context, tx store.Session, am store.AggregateMetadata[K]) error {
+	// What the marker has in common with the stream comes from the stored event, because the metadata does not have it:
+	// without the discriminators, whoever loads the aggregate by them would not see the marker and could not save.
+	last, err := r.LastEvent(ctx, am.ID)
+	if err != nil {
+		return err
+	}
+
 	aggID := am.ID.String()
-	id := eventid.NewAfterTime(am.UpdatedAt)
-	tx := store.TxFromContext(ctx)
-	err := r.InsertEvent(ctx, tx, &Event{
-		ID:               id,
+	err = r.InsertEvent(ctx, tx, &Event{
+		// the ID can be later than CreatedAt
+		ID:               eventid.NewAfterTime(last.ID.Time()),
 		AggregateID:      aggID,
 		AggregateIDHash:  util.HashToInt(aggID),
-		AggregateVersion: ver,
+		AggregateVersion: am.Version + 1,
 		AggregateKind:    am.Type,
 		Kind:             eventsourcing.KindNoOpEvent,
-		CreatedAt:        time.Now(),
+		CreatedAt:        time.Now().UTC(),
+		Discriminator:    last.Discriminator,
 	})
 	return faults.Wrap(err)
 }

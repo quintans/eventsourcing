@@ -8,12 +8,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jmoiron/sqlx"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/quintans/eventsourcing"
+	"github.com/quintans/eventsourcing/eventid"
 	"github.com/quintans/eventsourcing/store"
 	"github.com/quintans/eventsourcing/store/postgresql"
 	"github.com/quintans/eventsourcing/test"
+	"github.com/quintans/eventsourcing/test/storetests"
 	"github.com/quintans/eventsourcing/util/ids"
 )
 
@@ -51,6 +55,8 @@ func (l *freeLock) state() (locked bool, locks int) {
 // balances is a projection rebuilt from the current state of every account.
 type balances struct {
 	name string
+	// onFlush is optional
+	onFlush func(meta store.AggregateMetadata[ids.AggID])
 
 	mu      sync.Mutex
 	flushed map[ids.AggID]int64
@@ -63,6 +69,9 @@ func (b *balances) Steps() []postgresql.ProjectionMigrationStep[ids.AggID] {
 }
 
 func (b *balances) Flush(_ context.Context, meta store.AggregateMetadata[ids.AggID], agg eventsourcing.Aggregater[ids.AggID]) error {
+	if b.onFlush != nil {
+		b.onFlush(meta)
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.flushed[meta.ID] = agg.(*test.Account).Balance()
@@ -73,6 +82,46 @@ func (b *balances) count() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return len(b.flushed)
+}
+
+// accountByID returns the function that gives the current state of an account to the migration.
+func accountByID(
+	es eventsourcing.EventStore[*test.Account, ids.AggID, *ids.AggID],
+	r *postgresql.EsRepository[ids.AggID, *ids.AggID],
+) func(context.Context, string) (eventsourcing.Aggregater[ids.AggID], store.AggregateMetadata[ids.AggID], error) {
+	return func(ctx context.Context, aggregateID string) (eventsourcing.Aggregater[ids.AggID], store.AggregateMetadata[ids.AggID], error) {
+		var meta store.AggregateMetadata[ids.AggID]
+		id, err := ids.Parse(aggregateID)
+		if err != nil {
+			return nil, meta, err
+		}
+		acc, err := es.Retrieve(ctx, id)
+		if err != nil {
+			return nil, meta, err
+		}
+		events, err := r.GetAggregateEvents(ctx, id, -1)
+		if err != nil {
+			return nil, meta, err
+		}
+		last := events[len(events)-1]
+		meta = store.AggregateMetadata[ids.AggID]{
+			Type:      test.KindAccount,
+			ID:        id,
+			Version:   last.AggregateVersion,
+			UpdatedAt: last.CreatedAt,
+		}
+		return acc, meta, nil
+	}
+}
+
+func waitMigrated(t *testing.T, db *sqlx.DB, proj *balances) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		var count int
+		// the table is created by the migration
+		err := db.Get(&count, "SELECT count(*) FROM projection_migration WHERE name = $1", proj.name)
+		return err == nil && count == 1
+	}, 30*time.Second, 50*time.Millisecond, "projection %s was not migrated", proj.name)
 }
 
 func TestMigrateConsistentProjection(t *testing.T) {
@@ -96,41 +145,11 @@ func TestMigrateConsistentProjection(t *testing.T) {
 		want[acc.GetID()] = 100 + int64(i)
 	}
 
-	getByID := func(ctx context.Context, aggregateID string) (eventsourcing.Aggregater[ids.AggID], store.AggregateMetadata[ids.AggID], error) {
-		id, err := ids.Parse(aggregateID)
-		if err != nil {
-			return nil, store.AggregateMetadata[ids.AggID]{}, err
-		}
-		acc, err := es.Retrieve(ctx, id)
-		if err != nil {
-			return nil, store.AggregateMetadata[ids.AggID]{}, err
-		}
-		events, err := r.GetAggregateEvents(ctx, id, -1)
-		if err != nil {
-			return nil, store.AggregateMetadata[ids.AggID]{}, err
-		}
-		last := events[len(events)-1]
-		return acc, store.AggregateMetadata[ids.AggID]{
-			Type:      test.KindAccount,
-			ID:        id,
-			Version:   last.AggregateVersion,
-			UpdatedAt: last.CreatedAt,
-		}, nil
-	}
-
-	done := func(name string) bool {
-		var count int
-		// the table is created by the migration
-		if err := db.Get(&count, "SELECT count(*) FROM projection_migration WHERE name = $1", name); err != nil {
-			return false
-		}
-		return count == 1
-	}
-
+	getByID := accountByID(es, r)
 	lock := &freeLock{}
 	proj := &balances{name: test.RandStr("balances"), flushed: map[ids.AggID]int64{}}
 	require.NoError(t, r.MigrateConsistentProjection(ctx, logger, lock, proj, getByID))
-	require.Eventually(t, func() bool { return done(proj.name) }, 30*time.Second, 50*time.Millisecond, "flushed %d of %d", proj.count(), accounts)
+	waitMigrated(t, db, proj)
 
 	// every aggregate was flushed with its state, under the lock, which was released in the end
 	require.Equal(t, want, proj.flushed)
@@ -167,4 +186,118 @@ func TestMigrateConsistentProjection(t *testing.T) {
 	require.Zero(t, again.count())
 	_, locks = lock.state()
 	require.Equal(t, 1, locks, "it should not even take the lock")
+}
+
+func TestMigrateConsistentProjectionKeepsTheStreamUsable(t *testing.T) {
+	t.Parallel()
+
+	db := connect(t, dbConfig)
+	table := test.RandStr("events")
+	r, err := postgresql.NewStoreWithURL(
+		dbConfig.URL(),
+		postgresql.WithEventsTable[ids.AggID](table),
+		postgresql.WithDiscriminatorKeys[ids.AggID](storetests.TenantKey),
+	)
+	require.NoError(t, err)
+	es, err := eventsourcing.NewEventStore[*test.Account](r, test.NewJSONCodec())
+	require.NoError(t, err)
+
+	tenant := eventsourcing.Discriminator{storetests.TenantKey: "acme"}
+	acme := eventsourcing.SetCtxDiscriminator(t.Context(), tenant)
+	create := func(ctx context.Context) ids.AggID {
+		t.Helper()
+		acc, err := test.NewAccount("Paulo", 100)
+		require.NoError(t, err)
+		require.NoError(t, es.Create(ctx, acc))
+		return acc.GetID()
+	}
+	withTenant, without := create(acme), create(t.Context())
+
+	// an ID can be later than the creation time of its event
+	ahead := eventid.NewWithTime(time.Now().Add(time.Hour))
+	_, err = db.Exec("UPDATE "+table+" SET id = $1 WHERE aggregate_id = $2", ahead.String(), withTenant.String())
+	require.NoError(t, err)
+
+	proj := &balances{name: test.RandStr("balances"), flushed: map[ids.AggID]int64{}}
+	require.NoError(t, r.MigrateConsistentProjection(t.Context(), logger, &freeLock{}, proj, accountByID(es, r)))
+	waitMigrated(t, db, proj)
+
+	for _, tt := range []struct {
+		name string
+		ctx  context.Context
+		id   ids.AggID
+		disc eventsourcing.Discriminator
+	}{
+		{"with a tenant", acme, withTenant, tenant},
+		{"without a tenant", t.Context(), without, eventsourcing.Discriminator{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			events, err := r.GetAggregateEvents(t.Context(), tt.id, -1)
+			require.NoError(t, err)
+			require.Len(t, events, 2)
+			created, noop := events[0], events[1]
+			require.Equal(t, eventsourcing.KindNoOpEvent, noop.Kind)
+			assert.Equal(t, tt.disc, noop.Discriminator)
+			assert.Positive(t, noop.ID.Compare(created.ID), "the marker must come after the event before it")
+			assert.WithinDuration(t, created.CreatedAt, noop.CreatedAt, time.Minute)
+
+			assert.NoError(t, es.Update(tt.ctx, tt.id, func(a *test.Account) (*test.Account, error) {
+				return a, a.Deposit(1)
+			}))
+			acc, err := es.Retrieve(tt.ctx, tt.id)
+			require.NoError(t, err)
+			assert.Equal(t, int64(101), acc.Balance())
+		})
+	}
+}
+
+func TestMigrateConsistentProjectionWithAConcurrentChange(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	db := connect(t, dbConfig)
+	r, err := postgresql.NewStoreWithURL(dbConfig.URL(), postgresql.WithEventsTable[ids.AggID](test.RandStr("events")))
+	require.NoError(t, err)
+	es, err := eventsourcing.NewEventStore[*test.Account](r, test.NewJSONCodec())
+	require.NoError(t, err)
+	acc, err := test.NewAccount("Paulo", 100)
+	require.NoError(t, err)
+	require.NoError(t, es.Create(ctx, acc))
+
+	// the account changes after its state was read, but before the marker is added
+	var flushes int
+	var updateErr error
+	proj := &balances{name: test.RandStr("balances"), flushed: map[ids.AggID]int64{}}
+	proj.onFlush = func(meta store.AggregateMetadata[ids.AggID]) {
+		flushes++
+		if flushes == 1 {
+			updateErr = es.Update(ctx, meta.ID, func(a *test.Account) (*test.Account, error) { return a, a.Deposit(10) })
+		}
+	}
+	require.NoError(t, r.MigrateConsistentProjection(ctx, logger, &freeLock{}, proj, accountByID(es, r)))
+	waitMigrated(t, db, proj)
+
+	require.NoError(t, updateErr)
+	require.Equal(t, 2, flushes, "it must be flushed again with the new state")
+	require.Equal(t, int64(110), proj.flushed[acc.GetID()])
+}
+
+func TestMigrateConsistentProjectionRefusesUndeclaredDiscriminators(t *testing.T) {
+	t.Parallel()
+
+	table := test.RandStr("events")
+	_, err := postgresql.NewStoreWithURL(
+		dbConfig.URL(),
+		postgresql.WithEventsTable[ids.AggID](table),
+		postgresql.WithDiscriminatorKeys[ids.AggID](storetests.TenantKey),
+	)
+	require.NoError(t, err)
+	r, err := postgresql.NewStoreWithURL(dbConfig.URL(), postgresql.WithEventsTable[ids.AggID](table))
+	require.NoError(t, err)
+	es, err := eventsourcing.NewEventStore[*test.Account](r, test.NewJSONCodec())
+	require.NoError(t, err)
+
+	proj := &balances{name: test.RandStr("balances"), flushed: map[ids.AggID]int64{}}
+	err = r.MigrateConsistentProjection(t.Context(), logger, &freeLock{}, proj, accountByID(es, r))
+	require.ErrorContains(t, err, "'tenant' must be declared")
 }

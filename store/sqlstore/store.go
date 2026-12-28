@@ -433,6 +433,20 @@ func (r *Repository[K, PK]) GetAggregateEvents(ctx context.Context, aggregateID 
 	return events, nil
 }
 
+// LastEvent returns the last event of an aggregate, whatever its discriminators are.
+func (r *Repository[K, PK]) LastEvent(ctx context.Context, aggregateID K) (*eventsourcing.Event[K], error) {
+	query := fmt.Sprintf("SELECT * FROM %s WHERE aggregate_id = ? AND migration = 0 ORDER BY aggregate_version DESC LIMIT 1", r.cfg.EventsTable)
+	events, err := r.queryEvents(ctx, query, aggregateID.String())
+	if err != nil {
+		return nil, faults.Errorf("getting last event of aggregate '%s': %w", aggregateID, err)
+	}
+	if len(events) == 0 {
+		return nil, faults.Wrap(eventsourcing.ErrUnknownAggregateID)
+	}
+
+	return events[0], nil
+}
+
 func (r *Repository[K, PK]) Forget(ctx context.Context, request eventsourcing.ForgetRequest[K], forget func(kind eventsourcing.Kind, body []byte) ([]byte, error)) error {
 	// When Forget() is called, the aggregate is no longer used, therefore if it fails, it can be called again.
 
