@@ -84,17 +84,23 @@ type Snapshot[K ID] struct {
 	AggregateID      K
 	AggregateVersion uint32
 	AggregateKind    Kind
-	Body             []byte
-	CreatedAt        time.Time
-	Discriminator    Discriminator
+	// StateVersion is the version of the state in the body. See [SnapshotVersioner].
+	StateVersion  uint32
+	Body          []byte
+	CreatedAt     time.Time
+	Discriminator Discriminator
 }
 
 type EsRepository[K ID] interface {
 	SaveEvent(ctx context.Context, eRec *EventRecord[K]) (id eventid.EventID, version uint32, err error)
+	// HasIdempotencyKey reports whether an event of the aggregate, even if replaced by a migration, was saved with the key.
+	HasIdempotencyKey(ctx context.Context, aggregateID K, key string) (bool, error)
 	GetSnapshot(ctx context.Context, aggregateID K) (Snapshot[K], error)
 	IsSnapshotEnabled() bool
 	SaveSnapshot(ctx context.Context, snapshot *Snapshot[K]) error
 	GetAggregateEvents(ctx context.Context, aggregateID K, snapVersion int) ([]*Event[K], error)
+	// Forget replaces the body of the events and snapshots with what the function returns.
+	// If it returns ErrDiscardSnapshot, the snapshot is deleted.
 	Forget(ctx context.Context, request ForgetRequest[K], forget func(kind Kind, body []byte) ([]byte, error)) error
 	MigrateInPlaceCopyReplace(
 		ctx context.Context,
@@ -143,7 +149,10 @@ type EventRecord[K ID] struct {
 	Version       uint32
 	AggregateKind Kind
 	CreatedAt     time.Time
-	Details       []EventRecordDetail
+	// IdempotencyKey, if not empty, is saved in the first event. If the aggregate already has it,
+	// nothing is saved and the error is ErrConcurrentModification.
+	IdempotencyKey string
+	Details        []EventRecordDetail
 }
 
 type EventRecordDetail struct {
@@ -180,7 +189,7 @@ func MergeCtxDiscriminator(ctx context.Context, disc Discriminator) context.Cont
 type EventStorer[T Aggregater[K], K ID] interface {
 	Create(ctx context.Context, aggregate T) error
 	Retrieve(ctx context.Context, aggregateID K) (T, error)
-	Update(ctx context.Context, aggregateID K, do func(T) (T, error)) error
+	Update(ctx context.Context, aggregateID K, do func(T) (T, error), options ...UpdateOption) error
 	// Forget erases the values of the specified fields
 	Forget(ctx context.Context, request ForgetRequest[K], forget func(Kinder) (Kinder, error)) error
 }
@@ -198,10 +207,11 @@ func EsSnapshotThreshold(threshold uint32) EsOption {
 	}
 }
 
-// EsSnapshotErrorHandler sets the function that receives the errors of saving a snapshot.
+// EsSnapshotErrorHandler sets the function that receives the errors of loading and saving snapshots.
 // By default they are logged with the default slog logger.
 //
-// The events are already saved when a snapshot fails, so Create and Update do not return its error.
+// They are not returned to the caller. If a snapshot cannot be loaded, the aggregate is loaded from its events.
+// If it cannot be saved, the events are already saved, and the next change tries again.
 // The handler is called synchronously and must support concurrent calls.
 func EsSnapshotErrorHandler(handler func(ctx context.Context, err error)) EsOption {
 	return func(opts *EsOptions) {
@@ -212,7 +222,7 @@ func EsSnapshotErrorHandler(handler func(ctx context.Context, err error)) EsOpti
 }
 
 func logSnapshotError(ctx context.Context, err error) {
-	slog.WarnContext(ctx, "Failed to save snapshot", "error", err)
+	slog.WarnContext(ctx, "Snapshot failure", "error", err)
 }
 
 // EventStore represents the event store
@@ -251,10 +261,30 @@ func NewEventStore[T Aggregater[K], K ID, PK IDPt[K]](repo EsRepository[K], code
 // Update loads the aggregate from the event store and handles it to the handler function, saving the returning Aggregater in the event store.
 // If no aggregate is found for the provided ID the error ErrUnknownAggregateID is returned.
 // If the handler function returns nil for the Aggregater or an error, the save action is ignored.
-func (es EventStore[T, K, PK]) Update(ctx context.Context, aggregateID K, do func(T) (T, error)) error {
+// Use [WithIdempotencyKey] to make sure that a change that can be repeated is applied only once.
+func (es EventStore[T, K, PK]) Update(ctx context.Context, aggregateID K, do func(T) (T, error), options ...UpdateOption) error {
+	var opts updateOptions
+	for _, f := range options {
+		f(&opts)
+	}
+	if err := opts.validate(); err != nil {
+		return err
+	}
+
 	a, version, updatedAt, eventsCounter, err := es.retrieve(ctx, aggregateID)
 	if err != nil {
 		return err
+	}
+
+	if opts.idempotent {
+		// If the key is saved by someone else after this, the version changes and the save fails.
+		done, err := es.store.HasIdempotencyKey(ctx, aggregateID, opts.idempotencyKey)
+		if err != nil {
+			return faults.Errorf("checking idempotency key of aggregate '%s': %w", aggregateID, err)
+		}
+		if done {
+			return nil
+		}
 	}
 
 	a, err = do(a)
@@ -262,7 +292,7 @@ func (es EventStore[T, K, PK]) Update(ctx context.Context, aggregateID K, do fun
 		return err
 	}
 
-	return es.save(ctx, a, version, updatedAt, eventsCounter)
+	return es.save(ctx, a, version, updatedAt, eventsCounter, opts.idempotencyKey)
 }
 
 func (es EventStore[T, K, PK]) Retrieve(ctx context.Context, aggregateID K) (T, error) {
@@ -272,29 +302,25 @@ func (es EventStore[T, K, PK]) Retrieve(ctx context.Context, aggregateID K) (T, 
 
 func (es EventStore[T, K, PK]) retrieve(ctx context.Context, aggregateID K) (T, uint32, time.Time, uint32, error) {
 	var zero T
-	snap, err := es.store.GetSnapshot(ctx, aggregateID)
-	if err != nil {
-		return zero, 0, time.Time{}, 0, err
+	aggregate, snap, ok, err := es.restoreSnapshot(ctx, aggregateID)
+	if ctx.Err() != nil {
+		return zero, 0, time.Time{}, 0, ctx.Err()
 	}
-	var aggregate T
-	var aggregateVersion uint32
-	var updatedAt time.Time
-	if len(snap.Body) != 0 {
-		aggregate, err = es.RehydrateAggregate(snap.AggregateKind, aggregateID, snap.Body)
-		if err != nil {
-			return zero, 0, time.Time{}, 0, err
-		}
-		aggregateVersion = snap.AggregateVersion
-		updatedAt = snap.CreatedAt
+	if err != nil {
+		// A snapshot is only an optimization. All the state is in the events.
+		es.snapshotErrorHandler(ctx, faults.Errorf("loading snapshot of aggregate '%s': %w", aggregateID, err))
 	}
 
-	var zeroID K
-	var events []*Event[K]
-	if snap.AggregateID == zeroID {
-		events, err = es.store.GetAggregateEvents(ctx, aggregateID, -1)
-	} else {
-		events, err = es.store.GetAggregateEvents(ctx, aggregateID, int(snap.AggregateVersion))
+	var aggregateVersion uint32
+	var updatedAt time.Time
+	afterVersion := -1
+	if ok {
+		aggregateVersion = snap.AggregateVersion
+		updatedAt = snap.CreatedAt
+		afterVersion = int(snap.AggregateVersion)
 	}
+
+	events, err := es.store.GetAggregateEvents(ctx, aggregateID, afterVersion)
 	if err != nil {
 		return zero, 0, time.Time{}, 0, err
 	}
@@ -324,6 +350,37 @@ func (es EventStore[T, K, PK]) retrieve(ctx context.Context, aggregateID K) (T, 
 	}
 
 	return aggregate, aggregateVersion, updatedAt, eventsCounter, nil
+}
+
+// restoreSnapshot returns the aggregate as it was in its last snapshot.
+// It returns false if there is no snapshot or if it was saved with another version of the state.
+func (es EventStore[T, K, PK]) restoreSnapshot(ctx context.Context, aggregateID K) (T, Snapshot[K], bool, error) {
+	var zero T
+	snap, err := es.store.GetSnapshot(ctx, aggregateID)
+	if err != nil {
+		return zero, snap, false, err
+	}
+	if len(snap.Body) == 0 {
+		return zero, snap, false, nil
+	}
+
+	// without a body it is a new aggregate, of the type that was saved
+	blank, err := es.codec.Decode(nil, DecoderMeta[K]{
+		Kind:        snap.AggregateKind,
+		AggregateID: aggregateID,
+	})
+	if err != nil {
+		return zero, snap, false, faults.Errorf("creating aggregate of kind '%s': %w", snap.AggregateKind, err)
+	}
+	if SnapshotVersionOf(blank) != snap.StateVersion {
+		return zero, snap, false, nil
+	}
+
+	aggregate, err := es.RehydrateAggregate(snap.AggregateKind, aggregateID, snap.Body)
+	if err != nil {
+		return zero, snap, false, err
+	}
+	return aggregate, snap, true, nil
 }
 
 func (es EventStore[T, K, PK]) ApplyChangeFromHistory(agg Aggregater[K], e *Event[K]) error {
@@ -365,7 +422,7 @@ func (es EventStore[T, K, PK]) RehydrateEvent(kind Kind, body []byte) (Kinder, e
 // Create saves the events of the aggregater into the event store.
 // If it fails, the aggregate keeps its events and Create can be called again with it.
 func (es EventStore[T, K, PK]) Create(ctx context.Context, aggregate T) (err error) {
-	return es.save(ctx, aggregate, 0, time.Now(), 0)
+	return es.save(ctx, aggregate, 0, time.Now(), 0, "")
 }
 
 func (es EventStore[T, K, PK]) save(
@@ -374,6 +431,7 @@ func (es EventStore[T, K, PK]) save(
 	version uint32,
 	updatedAt time.Time,
 	eventsCounter uint32,
+	idempotencyKey string,
 ) (err error) {
 	events := aggregate.PendingEvents()
 	eventsLen := len(events)
@@ -399,11 +457,12 @@ func (es EventStore[T, K, PK]) save(
 
 	now := time.Now()
 	rec := &EventRecord[K]{
-		AggregateID:   aggregate.GetID(),
-		Version:       version,
-		AggregateKind: tName,
-		CreatedAt:     now,
-		Details:       details,
+		AggregateID:    aggregate.GetID(),
+		Version:        version,
+		AggregateKind:  tName,
+		CreatedAt:      now,
+		IdempotencyKey: idempotencyKey,
+		Details:        details,
 	}
 
 	id, lastVersion, err := es.store.SaveEvent(ctx, rec)
@@ -435,6 +494,7 @@ func (es EventStore[T, K, PK]) saveSnapshot(ctx context.Context, aggregate T, id
 		AggregateID:      aggregate.GetID(),
 		AggregateVersion: version,
 		AggregateKind:    aggregate.GetKind(),
+		StateVersion:     SnapshotVersionOf(aggregate),
 		Body:             body,
 		CreatedAt:        createdAt,
 	})
@@ -452,6 +512,10 @@ func (es EventStore[T, K, PK]) Forget(ctx context.Context, request ForgetRequest
 			AggregateID: request.AggregateID,
 		})
 		if err != nil {
+			if kind != request.EventKind {
+				// a snapshot of an older version of the aggregate
+				return nil, faults.Errorf("decoding snapshot of kind '%s': %w", kind, errors.Join(ErrDiscardSnapshot, err))
+			}
 			return nil, err
 		}
 		k, err = forget(k)

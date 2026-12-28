@@ -204,6 +204,26 @@ func (r *EsRepository[K, PK]) createSchema(dbx *sqlx.DB) error {
 		}
 	}
 
+	// tables created by older releases do not have it
+	count = 0
+	err = dbx.Get(&count, "SELECT count(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name=$1 AND column_name='idempotency_key'", r.EventsTable())
+	if err != nil {
+		return faults.Wrap(err)
+	}
+	if count == 0 {
+		sqls = append(sqls, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR (%d) NULL`, r.EventsTable(), eventsourcing.MaxIdempotencyKeySize))
+	}
+	idemIndex := r.EventsTable() + "_idem_key_uk"
+	count = 0
+	// the server truncates long names
+	err = dbx.Get(&count, "SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() AND tablename=$1 AND indexname=$2::name", r.EventsTable(), idemIndex)
+	if err != nil {
+		return faults.Wrap(err)
+	}
+	if count == 0 {
+		sqls = append(sqls, fmt.Sprintf(`CREATE UNIQUE INDEX IF NOT EXISTS %s ON %s (aggregate_id, idempotency_key) WHERE idempotency_key IS NOT NULL`, idemIndex, r.EventsTable()))
+	}
+
 	if r.SnapshotsTable() != "" {
 		count = 0
 		err := dbx.Get(&count, "SELECT count(*) FROM information_schema.tables WHERE table_name=$1", r.SnapshotsTable())
@@ -224,6 +244,16 @@ func (r *EsRepository[K, PK]) createSchema(dbx *sqlx.DB) error {
 		);`, r.SnapshotsTable(), r.EventsTable()),
 				fmt.Sprintf(`CREATE INDEX %[1]s_agg_id_idx ON %[1]s (aggregate_id);`, r.SnapshotsTable()),
 			)
+		}
+
+		// tables created by older releases do not have it
+		count = 0
+		err = dbx.Get(&count, "SELECT count(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name=$1 AND column_name='state_version'", r.SnapshotsTable())
+		if err != nil {
+			return faults.Wrap(err)
+		}
+		if count == 0 {
+			sqls = append(sqls, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS state_version BIGINT NOT NULL DEFAULT 0`, r.SnapshotsTable()))
 		}
 
 		// check to see if there are new discriminator columns

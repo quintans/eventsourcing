@@ -261,6 +261,7 @@ func (r *EsRepository[K, PK]) saveMigration(
 				AggregateID:      last.AggregateID.String(),
 				AggregateVersion: version,
 				AggregateKind:    aggregate.GetKind(),
+				StateVersion:     eventsourcing.SnapshotVersionOf(aggregate),
 				Body:             body,
 				CreatedAt:        time.Now().UTC(),
 				Discriminator:    fromDiscriminator(r.discriminator),

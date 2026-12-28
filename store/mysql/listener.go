@@ -274,7 +274,8 @@ func (h *binlogHandler[K, PK]) OnRow(e *canal.RowsEvent) (err error) {
 
 	// base value for canal.InsertAction
 	for i := 0; i < len(e.Rows); i++ {
-		r := rec{row: e.Rows[i], cols: columns}
+		// Columns are added at the end of the table. A row from before that has fewer columns than the table.
+		r := rec{row: e.Rows[i], cols: columns[:min(len(columns), len(e.Rows[i]))]}
 		id, err := eventid.Parse(r.getAsString("id"))
 		if err != nil {
 			return faults.Wrap(err)

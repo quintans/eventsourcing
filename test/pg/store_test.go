@@ -18,6 +18,7 @@ import (
 	"github.com/quintans/eventsourcing"
 	"github.com/quintans/eventsourcing/eventid"
 	"github.com/quintans/eventsourcing/sink/poller"
+	"github.com/quintans/eventsourcing/store"
 	"github.com/quintans/eventsourcing/store/postgresql"
 	"github.com/quintans/eventsourcing/test"
 	"github.com/quintans/eventsourcing/util/ids"
@@ -36,6 +37,7 @@ type Snapshot struct {
 	AggregateID      string             `db:"aggregate_id,omitempty"`
 	AggregateVersion uint32             `db:"aggregate_version,omitempty"`
 	AggregateKind    eventsourcing.Kind `db:"aggregate_kind,omitempty"`
+	StateVersion     uint32             `db:"state_version"`
 	Body             []byte             `db:"body,omitempty"`
 	CreatedAt        time.Time          `db:"created_at,omitempty"`
 }
@@ -51,6 +53,7 @@ type Event struct {
 	CreatedAt        time.Time          `db:"created_at"`
 	Migration        int                `db:"migration"`
 	Migrated         bool               `db:"migrated"`
+	IdempotencyKey   store.NilString    `db:"idempotency_key,omitempty"`
 }
 
 var dbConfig DBConfig

@@ -64,6 +64,7 @@ type Event struct {
 	CreatedAt        time.Time          `bson:"created_at,omitempty"`
 	Migration        int                `bson:"migration"`
 	Migrated         bool               `bson:"migrated"`
+	IdempotencyKey   string             `bson:"idempotency_key,omitempty"`
 }
 
 type Snapshot struct {
@@ -71,6 +72,7 @@ type Snapshot struct {
 	AggregateID      string             `bson:"aggregate_id,omitempty"`
 	AggregateVersion uint32             `bson:"aggregate_version,omitempty"`
 	AggregateKind    eventsourcing.Kind `bson:"aggregate_kind,omitempty"`
+	StateVersion     uint32             `bson:"state_version,omitempty"`
 	Body             []byte             `bson:"body,omitempty"`
 	CreatedAt        time.Time          `bson:"created_at,omitempty"`
 	Discriminator    bson.M
@@ -285,9 +287,15 @@ func (r *EsRepository[K, PK]) SaveEvent(ctx context.Context, eRec *eventsourcing
 	var id eventid.EventID
 	version := eRec.Version
 	err := r.WithTx(ctx, func(ctx context.Context) error {
-		for _, e := range eRec.Details {
+		// the driver can call this function again
+		version = eRec.Version
+		for i, e := range eRec.Details {
 			version++
 			id = e.ID
+			key := ""
+			if i == 0 {
+				key = eRec.IdempotencyKey
+			}
 			aggIDStr := eRec.AggregateID.String()
 			disc := r.discriminatorMerge(ctx, store.OnPersist)
 			err := r.saveEvent(
@@ -302,6 +310,7 @@ func (r *EsRepository[K, PK]) SaveEvent(ctx context.Context, eRec *eventsourcing
 					AggregateVersion: version,
 					Discriminator:    fromDiscriminator(disc),
 					CreatedAt:        eRec.CreatedAt,
+					IdempotencyKey:   key,
 				},
 				id,
 			)
@@ -320,6 +329,21 @@ func (r *EsRepository[K, PK]) SaveEvent(ctx context.Context, eRec *eventsourcing
 	}
 
 	return id, version, nil
+}
+
+func (r *EsRepository[K, PK]) HasIdempotencyKey(ctx context.Context, aggregateID K, key string) (bool, error) {
+	filter := bson.D{
+		{Key: "aggregate_id", Value: aggregateID.String()},
+		{Key: "idempotency_key", Value: key},
+	}
+	err := r.eventsCollection().FindOne(ctx, filter, options.FindOne().SetProjection(bson.D{{Key: "_id", Value: 1}})).Err()
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return false, nil
+	}
+	if err != nil {
+		return false, faults.Errorf("querying idempotency key: %w", err)
+	}
+	return true, nil
 }
 
 func (r *EsRepository[K, PK]) discriminatorMerge(ctx context.Context, kind store.DiscriminatorHookKind) eventsourcing.Discriminator {
@@ -403,6 +427,7 @@ func (r *EsRepository[K, PK]) GetSnapshot(ctx context.Context, aggregateID K) (e
 		AggregateID:      aggregateID,
 		AggregateVersion: snap.AggregateVersion,
 		AggregateKind:    snap.AggregateKind,
+		StateVersion:     snap.StateVersion,
 		Body:             snap.Body,
 		CreatedAt:        snap.CreatedAt,
 		Discriminator:    toDiscriminator(snap.Discriminator),
@@ -420,6 +445,7 @@ func (r *EsRepository[K, PK]) SaveSnapshot(ctx context.Context, snapshot *events
 		AggregateID:      snapshot.AggregateID.String(),
 		AggregateVersion: snapshot.AggregateVersion,
 		AggregateKind:    snapshot.AggregateKind,
+		StateVersion:     snapshot.StateVersion,
 		Body:             snapshot.Body,
 		CreatedAt:        snapshot.CreatedAt,
 		Discriminator:    fromDiscriminator(disc),
@@ -515,14 +541,21 @@ func (r *EsRepository[K, PK]) Forget(ctx context.Context, request eventsourcing.
 	}
 
 	for _, s := range snaps {
+		filter := bson.D{
+			{Key: "_id", Value: s.ID},
+		}
+
 		body, err := forget(s.AggregateKind, s.Body)
+		if errors.Is(err, eventsourcing.ErrDiscardSnapshot) {
+			if _, err := r.snapshotCollection().DeleteOne(ctx, filter); err != nil {
+				return faults.Errorf("Unable to discard snapshot with ID %s: %w", s.ID, err)
+			}
+			continue
+		}
 		if err != nil {
 			return err
 		}
 
-		filter := bson.D{
-			{Key: "_id", Value: s.ID},
-		}
 		update := bson.M{
 			"$set": bson.M{"body": body},
 		}

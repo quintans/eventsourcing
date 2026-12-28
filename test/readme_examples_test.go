@@ -258,3 +258,17 @@ func Example_partitionedForwarders() {
 	balancer := worker.NewWorkBalancer(logger, "accounts-forwarder", ledger, workers)
 	<-balancer.Start(ctx)
 }
+
+func Example_idempotentChanges() {
+	repo, _ := mysql.NewStoreWithURL[ids.AggID](dbURL)
+	es, _ := eventsourcing.NewEventStore[*test.Account](repo, test.NewJSONCodec())
+
+	var (
+		id      ids.AggID
+		eventID string
+	)
+
+	_ = es.Update(ctx, id, func(a *test.Account) (*test.Account, error) {
+		return a, a.Deposit(5)
+	}, eventsourcing.WithIdempotencyKey("refunds/"+eventID))
+}

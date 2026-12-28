@@ -22,7 +22,15 @@ import (
 const (
 	driverName      = "mysql"
 	uniqueViolation = 1062
+	duplicateColumn = 1060
+	duplicateIndex  = 1061
 )
+
+// alreadyExists reports whether the column or index being created exists.
+func alreadyExists(err error) bool {
+	var me *mysql.MySQLError
+	return errors.As(err, &me) && (me.Number == duplicateColumn || me.Number == duplicateIndex)
+}
 
 func isDup(err error) bool {
 	var me *mysql.MySQLError
@@ -186,6 +194,26 @@ func (r *EsRepository[K, PK]) createSchema(dbx *sqlx.DB) error {
 		}
 	}
 
+	// tables created by older releases do not have it
+	const columnQuery = "SELECT count(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name=? AND column_name=?"
+	count = 0
+	err = dbx.Get(&count, columnQuery, r.EventsTable(), "idempotency_key")
+	if err != nil {
+		return faults.Wrap(err)
+	}
+	if count == 0 {
+		// binary, so that keys that only differ in the case or in trailing spaces are different
+		sqls = append(sqls, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN idempotency_key VARBINARY (%d) NULL`, r.EventsTable(), eventsourcing.MaxIdempotencyKeySize))
+	}
+	count = 0
+	err = dbx.Get(&count, "SELECT count(*) FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name=? AND index_name='evt_idem_key_uk'", r.EventsTable())
+	if err != nil {
+		return faults.Wrap(err)
+	}
+	if count == 0 {
+		sqls = append(sqls, fmt.Sprintf(`CREATE UNIQUE INDEX evt_idem_key_uk ON %s (aggregate_id, idempotency_key)`, r.EventsTable()))
+	}
+
 	if r.SnapshotsTable() != "" {
 		count = 0
 		err := dbx.Get(&count, "SELECT count(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name=?", r.SnapshotsTable())
@@ -208,6 +236,16 @@ func (r *EsRepository[K, PK]) createSchema(dbx *sqlx.DB) error {
 			)
 		}
 
+		// tables created by older releases do not have it
+		count = 0
+		err = dbx.Get(&count, columnQuery, r.SnapshotsTable(), "state_version")
+		if err != nil {
+			return faults.Wrap(err)
+		}
+		if count == 0 {
+			sqls = append(sqls, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN state_version BIGINT NOT NULL DEFAULT 0`, r.SnapshotsTable()))
+		}
+
 		// check to see if there are new discriminator columns
 		for _, k := range r.DiscriminatorKeys() {
 			count = 0
@@ -227,6 +265,10 @@ func (r *EsRepository[K, PK]) createSchema(dbx *sqlx.DB) error {
 	return r.WithTx(context.Background(), func(ctx context.Context, s store.Session) error {
 		for _, sql := range sqls {
 			_, err := s.ExecContext(ctx, sql)
+			if alreadyExists(err) {
+				// another instance, starting at the same time, was faster
+				continue
+			}
 			if err != nil {
 				return faults.Errorf("failed to execute %s: %w", sql, err)
 			}

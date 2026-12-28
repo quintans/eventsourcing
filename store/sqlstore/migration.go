@@ -213,6 +213,7 @@ func (r *Repository[K, PK]) saveMigration(
 				AggregateID:      aggID,
 				AggregateVersion: version,
 				AggregateKind:    aggregate.GetKind(),
+				StateVersion:     eventsourcing.SnapshotVersionOf(aggregate),
 				Body:             body,
 				CreatedAt:        now,
 				Discriminator:    disc,

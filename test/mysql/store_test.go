@@ -34,6 +34,7 @@ type Snapshot struct {
 	AggregateID      string             `db:"aggregate_id,omitempty"`
 	AggregateVersion uint32             `db:"aggregate_version,omitempty"`
 	AggregateKind    eventsourcing.Kind `db:"aggregate_kind,omitempty"`
+	StateVersion     uint32             `db:"state_version"`
 	Body             []byte             `db:"body,omitempty"`
 	CreatedAt        time.Time          `db:"created_at,omitempty"`
 	DiscTenant       store.NilString    `db:"disc_tenant,omitempty"`
@@ -51,6 +52,7 @@ type Event struct {
 	Migration        int                `db:"migration"`
 	Migrated         bool               `db:"migrated"`
 	DiscTenant       store.NilString    `db:"disc_tenant,omitempty"`
+	IdempotencyKey   store.NilString    `db:"idempotency_key,omitempty"`
 }
 
 func connect(t *testing.T, dbConfig DBConfig) *sqlx.DB {
