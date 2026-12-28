@@ -38,6 +38,7 @@ go get github.com/quintans/eventsourcing
 * **Idempotent Changes**: Commands that can be safely repeated
 * **GDPR Compliance**: Event forgetting capabilities
 * **Discriminators**: Additional fields/columns for event filtering
+* **Process Managers**: Changes that span several aggregates, with an [example](./examples/transfer/README.md)
 * **Event Metadata**: Who made a change, correlation IDs, or anything else about the circumstances of an event
 * **Reactive Streaming**: Real-time database change propagation to message buses
 * **Outbox Pattern**: Reliable event publishing with polling mechanism
@@ -242,6 +243,7 @@ _ = es.Update(ctx, id, func(a *test.Account) (*test.Account, error) {
 The key is saved with the events, in the same transaction. If the aggregate already has the key, `Update` returns without calling the function.
 
 - Use a key that is the same in every attempt, with the name of the process that makes the change. A key reused for another change silently skips it. It can have up to 255 bytes.
+- An event that is replaced by a [migration](#event-migration) is delivered again with another ID. If that can happen, use what the change is for, such as an order and a step, instead of the ID of the event.
 - Each key belongs to one aggregate. If a process changes several and stops halfway, a retry skips the ones that are done.
 - Simultaneous calls can still return `ErrConcurrentModification`. Try again with the same key.
 - If the function does not produce events, the key is not saved, and it runs again the next time.
@@ -304,6 +306,30 @@ handle := func(ctx context.Context, msg projection.Message[ids.AggID]) error {
 - The aggregates don't receive it. What affects their state belongs in the event.
 - `Forget` does not change it, so it must not have personal data. Use the ID of the user instead of the name or the email.
 - A [migration](#event-migration) keeps it if the handler uses `DefaultEventMigration` or copies `Metadata`.
+
+### Process Managers
+
+A process that spans several aggregates, such as a transfer between two accounts, cannot be saved in one transaction. A process manager is a projection that, instead of updating a read model, reacts to each event by changing the next aggregate.
+
+```go
+func (p *Process) Handle(ctx context.Context, msg projection.Message[ids.AggID]) error {
+	// ... decode the event and pass on its discriminators and metadata
+	switch e := event.(type) {
+	case *TransferRequested:
+		return p.askAccount(ctx, e.From, transferID, "debit", func(a *Account) error { return a.Debit(transferID, e.Money) })
+	case *MoneyDebited:
+		return p.answer(ctx, e.TransferID, "debit", (*Transfer).debited)
+	// ...
+	}
+	return nil
+}
+```
+
+- Change only one aggregate for each event, with an [idempotency key](#idempotent-changes), so that every step can be repeated after a crash.
+- Keep the state of the process in an aggregate of its own, whose events are the decisions.
+- When a step is refused, save the refusal as an event and undo the previous steps with new changes.
+
+The full example, with a refund, is in [examples/transfer](./examples/transfer/README.md).
 
 ### Outbox and Polling
 
