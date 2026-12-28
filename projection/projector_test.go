@@ -271,7 +271,65 @@ func TestProjectSkipsTheReplayWhenItIsUpToDate(t *testing.T) {
 	require.Empty(t, proj.handled())
 }
 
-// A projection that was stopped for longer than the catchup window replays what it missed.
+// resumableConsumer knows if the message bus still has everything since the last position.
+type resumableConsumer struct {
+	*liveConsumer
+	resumable bool
+	err       error
+}
+
+func (c resumableConsumer) CanResume(_ context.Context, name string) (bool, error) {
+	if name != "balances" {
+		return false, errors.New("unexpected projection " + name)
+	}
+	return c.resumable, c.err
+}
+
+// The message bus is what decides if a projection has to catchup again, not the time since the last catchup.
+func TestProjectAsksTheMessageBusIfItCanResume(t *testing.T) {
+	const window = 30 * time.Minute // the events are from one hour ago
+	for name, tc := range map[string]struct {
+		caughtUp  time.Duration
+		resumable bool
+		err       error
+		replayed  int
+		started   bool
+	}{
+		"an old catchup is not repeated":              {caughtUp: time.Hour, resumable: true, started: true},
+		"a recent catchup is not enough":              {caughtUp: 10 * time.Minute, started: true},
+		"the missed events come from the event store": {caughtUp: 2 * time.Hour, replayed: 3, started: true},
+		"it does not guess":                           {caughtUp: time.Hour, err: errors.New("bus is down")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			repo := newHistoryRepo(3)
+			consumer := newLiveConsumer()
+			proj := &recordingProjection{options: CatchUpOptions{CatchUpWindow: window}}
+			tokens := &tokenStore{}
+			key, err := NewResumeKey("balances", "accounts", 1)
+			require.NoError(t, err)
+			done := Token{Done: true, EventID: eventid.NewWithTime(time.Now().Add(-tc.caughtUp))}
+			require.NoError(t, tokens.Put(t.Context(), key.String(), done.String()))
+
+			projector := Project(quiet, nil, repo, resumableConsumer{consumer, tc.resumable, tc.err}, proj, tokens, 1)
+			_, err = projector.Start(t.Context())
+			require.NoError(t, err)
+			t.Cleanup(func() { projector.Stop(context.Background()) })
+
+			if !tc.started {
+				require.Eventually(t, func() bool { return !projector.IsRunning() }, 5*time.Second, 10*time.Millisecond)
+				require.Zero(t, repo.calls())
+				return
+			}
+			consumer.waitStarted(t)
+			require.Len(t, proj.handled(), tc.replayed)
+			require.Equal(t, tc.resumable, consumer.startTime == nil, "only a resumed consumer continues from where it was")
+			require.Equal(t, tc.resumable, repo.calls() == 0)
+		})
+	}
+}
+
+// A projection that was stopped for longer than the catchup window replays what it missed,
+// if the consumer cannot tell whether the message bus still has it.
 func TestProjectReplaysAfterBeingStoppedForTooLong(t *testing.T) {
 	repo := newHistoryRepo(6)
 	consumer := newLiveConsumer()

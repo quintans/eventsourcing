@@ -162,9 +162,16 @@ func resume[K eventsourcing.ID](
 	if err := catchupCtx.Err(); err != nil {
 		return err
 	}
-	if !catchup && time.Since(after.Time()) < catchUpWindow {
-		logger.Info("There is nothing to catchup. Starting consumer from the last position")
-		return startConsuming(workerCtx, name, nil, subscriber, projection)
+	if !catchup {
+		resumable, err := canResume(catchupCtx, subscriber, projection.Name(), after, catchUpWindow)
+		if err != nil {
+			return faults.Errorf("checking if the consumer can resume: %w", err)
+		}
+		if resumable {
+			logger.Info("There is nothing to catchup. Starting consumer from the last position")
+			return startConsuming(workerCtx, name, nil, subscriber, projection)
+		}
+		logger.Info("The message bus may no longer have all the events since the last position. Catching up", "after", after)
 	}
 
 	offset := util.IfZero(options.StartOffset, defaultUntilOffset)
@@ -243,6 +250,14 @@ func resume[K eventsourcing.ID](
 			after = until
 		}
 	}
+}
+
+// canResume reports whether a projection that finished its catchup can go straight to the message bus.
+func canResume[K eventsourcing.ID](ctx context.Context, subscriber Consumer[K], projectionName string, caughtUp eventid.EventID, window time.Duration) (bool, error) {
+	if r, ok := subscriber.(Resumer); ok {
+		return r.CanResume(ctx, projectionName)
+	}
+	return time.Since(caughtUp.Time()) < window, nil
 }
 
 func startConsuming[K eventsourcing.ID](

@@ -64,7 +64,10 @@ func WithMsgCodec[K eventsourcing.ID](codec sink.Codec[K]) SubOption[K] {
 	}
 }
 
-var _ projection.Consumer[*ulid.ULID] = (*Subscriber[*ulid.ULID])(nil)
+var (
+	_ projection.Consumer[*ulid.ULID] = (*Subscriber[*ulid.ULID])(nil)
+	_ projection.Resumer              = (*Subscriber[*ulid.ULID])(nil)
+)
 
 type Subscriber[K eventsourcing.ID] struct {
 	logger     *slog.Logger
@@ -133,14 +136,67 @@ func (s *Subscriber[K]) Topic() (topic string) {
 func (s *Subscriber[K]) positions(startTime time.Time) (map[int32]int64, error) {
 	bms := map[int32]int64{}
 	for _, p := range s.partitions {
+		// read first, so that a message arriving in between is not skipped
+		end, err := s.client.GetOffset(s.topic, p, sarama.OffsetNewest)
+		if err != nil {
+			return nil, faults.Wrap(err)
+		}
 		seq, err := s.client.GetOffset(s.topic, p, startTime.UnixMilli())
 		if err != nil {
 			return nil, faults.Wrap(err)
+		}
+		if seq < 0 {
+			// There are no messages since the start time. Without a valid offset nothing would be committed,
+			// and the messages arriving while the projection is stopped would be missed.
+			seq = end
 		}
 		bms[p] = seq
 	}
 
 	return bms, nil
+}
+
+// CanResume reports whether every partition has a committed offset for the projection
+// and the topic still has all the messages after it.
+func (s *Subscriber[K]) CanResume(_ context.Context, projName string) (bool, error) {
+	gID := groupID(projName, s.topic)
+	// it is not closed because that would close the client
+	admin, err := sarama.NewClusterAdminFromClient(s.client)
+	if err != nil {
+		return false, faults.Errorf("creating Kafka admin: %w", err)
+	}
+	committed, err := admin.ListConsumerGroupOffsets(gID, map[string][]int32{s.topic: s.partitions})
+	if err != nil {
+		return false, faults.Errorf("getting offsets of consumer group '%s': %w", gID, err)
+	}
+
+	for _, p := range s.partitions {
+		block := committed.GetBlock(s.topic, p)
+		if block == nil {
+			return false, nil
+		}
+		if !errors.Is(block.Err, sarama.ErrNoError) {
+			return false, faults.Errorf("getting offset of consumer group '%s' for partition %d: %w", gID, p, block.Err)
+		}
+		oldest, err := s.client.GetOffset(s.topic, p, sarama.OffsetOldest)
+		if err != nil {
+			return false, faults.Errorf("getting oldest offset of partition %d: %w", p, err)
+		}
+		newest, err := s.client.GetOffset(s.topic, p, sarama.OffsetNewest)
+		if err != nil {
+			return false, faults.Errorf("getting newest offset of partition %d: %w", p, err)
+		}
+		// without a commit the offset is -1. An offset after the end means that the topic was recreated
+		if block.Offset < 0 || block.Offset < oldest || block.Offset > newest {
+			s.logger.Info("Cannot resume from the committed offset",
+				"topic", s.topic, "consumer_group", gID, "partition", p,
+				"committed", block.Offset, "oldest", oldest, "newest", newest,
+			)
+			return false, nil
+		}
+	}
+
+	return true, nil
 }
 
 func groupID(projName, topic string) string {
@@ -269,6 +325,8 @@ func (c *Consumer[K]) Setup(session sarama.ConsumerGroupSession) (er error) {
 		session.MarkOffset(c.topic, part, pos, "")  // only moves to point AFTER the last consumed message of this group is
 		session.ResetOffset(c.topic, part, pos, "") // only moves to point BEFORE the last consumed message of this group is
 	}
+	// Other instances check the committed offsets to know if they can resume.
+	session.Commit()
 	// We need to clear the map, otherwise it will be used again in the next session
 	c.ClearSubPos()
 

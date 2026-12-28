@@ -82,6 +82,17 @@ type Consumer[K eventsourcing.ID] interface {
 	StartConsumer(ctx context.Context, startTime *time.Time, projectionName string, handle ConsumerHandler[K], options ...ConsumerOption[K]) error
 }
 
+// Resumer is implemented by a [Consumer] that can tell if the message bus still has all the messages
+// after the last position of a projection.
+//
+// If it does, a projection that finished its catchup continues from that position, however long ago the catchup was.
+// Without it, only [CatchUpOptions.CatchUpWindow] is used to decide.
+type Resumer interface {
+	// CanResume reports whether StartConsumer, without a start time, continues from the last position of the projection
+	// without missing messages. It must return false if it cannot be sure.
+	CanResume(ctx context.Context, projectionName string) (bool, error)
+}
+
 type ConsumerHandler[K eventsourcing.ID] func(ctx context.Context, e *sink.Message[K], partition uint32, seq uint64) error
 
 type ConsumerTopic struct {
@@ -188,7 +199,10 @@ type (
 )
 
 type CatchUpOptions struct {
-	StartOffset          time.Duration
+	StartOffset time.Duration
+	// CatchUpWindow is for how long the message bus is trusted to keep the messages. The default is 3 days.
+	// A catchup that takes longer is followed by another one, before consuming the message bus.
+	// If the consumer is not a [Resumer], a restart after this time since the last catchup does another one.
 	CatchUpWindow        time.Duration
 	UpdateResumeInterval time.Duration
 
