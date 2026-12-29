@@ -76,6 +76,7 @@ var (
 	_ projection.Consumer[*ulid.ULID] = (*Subscriber[*ulid.ULID])(nil)
 	_ projection.Resumer              = (*Subscriber[*ulid.ULID])(nil)
 	_ projection.Positioner           = (*Subscriber[*ulid.ULID])(nil)
+	_ projection.Tracker              = (*Subscriber[*ulid.ULID])(nil)
 )
 
 type Subscriber[K eventsourcing.ID] struct {
@@ -86,6 +87,8 @@ type Subscriber[K eventsourcing.ID] struct {
 
 	mu            sync.RWMutex
 	subscriptions []*nats.Subscription
+	// progresses of the running consumers, by stream and consumer
+	progresses map[progressKey]*progress
 }
 
 func NewSubscriber[K eventsourcing.ID, PK eventsourcing.IDPt[K]](
@@ -367,6 +370,7 @@ func (s *Subscriber[K]) StartConsumer(ctx context.Context, startTime *time.Time,
 			if err != nil {
 				return err
 			}
+			s.setProgress(progresses[part])
 		}
 	}
 

@@ -137,6 +137,19 @@ type Positioner interface {
 	CheckPosition(ctx context.Context, position string) error
 }
 
+// Tracker is implemented by a [Consumer] that can tell what a projection has already consumed.
+//
+// It is used to save the progress of a live projection. Without it, when the message bus loses messages that the
+// projection needs, the catchup starts where the last one ended.
+type Tracker interface {
+	// End returns the current end of all the partitions of the topic, including the ones consumed by other instances.
+	// The format is private to the consumer.
+	End(ctx context.Context) (string, error)
+	// Consumed reports whether the projection, in any of its instances, consumed all the messages before the end.
+	// It must return false if it cannot be sure, as when messages may have been removed before being consumed.
+	Consumed(ctx context.Context, projectionName, end string) (bool, error)
+}
+
 type ConsumerHandler[K eventsourcing.ID] func(ctx context.Context, e *sink.Message[K], partition uint32, seq uint64) error
 
 type ConsumerTopic struct {
@@ -253,6 +266,11 @@ type CatchUpOptions struct {
 	// If the consumer is not a [Resumer], a restart after this time since the last catchup does another one.
 	CatchUpWindow        time.Duration
 	UpdateResumeInterval time.Duration
+	// RecoveryMargin is how long before the saved progress of a live projection a new catchup starts, when the message
+	// bus no longer has all the messages that the projection needs. The default is 1 minute.
+	// It has to be longer than an event takes to reach the message bus, plus the difference between the clocks.
+	// The progress is only saved if the consumer is a [Tracker].
+	RecoveryMargin time.Duration
 
 	AggregateKinds []eventsourcing.Kind
 	// Discriminator filters on top of discriminator. Every key of the map is ANDed with every OR of the values

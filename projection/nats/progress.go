@@ -2,6 +2,7 @@ package nats
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"sync"
 	"time"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/quintans/eventsourcing/log"
 	"github.com/quintans/eventsourcing/projection"
+	snats "github.com/quintans/eventsourcing/sink/nats"
 )
 
 // checkInterval is how often a running consumer checks that the stream did not remove messages that it did not handle.
@@ -138,4 +140,99 @@ func (s *Subscriber[K]) watch(ctx context.Context, progresses map[uint32]*progre
 			}
 		}
 	}
+}
+
+type progressKey struct{ stream, consumer string }
+
+func (s *Subscriber[K]) setProgress(p *progress) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.progresses == nil {
+		s.progresses = map[progressKey]*progress{}
+	}
+	s.progresses[progressKey{p.stream, p.consumer}] = p
+}
+
+func (s *Subscriber[K]) getProgress(stream, consumer string) *progress {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.progresses[progressKey{stream, consumer}]
+}
+
+// End returns, as JSON, the end of the stream of each partition, whoever consumes it. See [projection.Tracker].
+func (s *Subscriber[K]) End(context.Context) (string, error) {
+	ends := map[uint32]streamPosition{}
+	// the partitions are consecutive, starting at 1
+	for part := uint32(1); ; part++ {
+		stream, err := snats.ComposeTopic(s.topic.Topic, part)
+		if err != nil {
+			return "", faults.Wrap(err)
+		}
+		info, err := s.js.StreamInfo(stream)
+		if errors.Is(err, nats.ErrStreamNotFound) {
+			break
+		}
+		if err != nil {
+			return "", faults.Errorf("getting stream '%s': %w", stream, err)
+		}
+		ends[part] = streamPosition{Created: info.Created, Next: info.State.LastSeq + 1}
+	}
+	for _, part := range s.topic.Partitions {
+		if _, ok := ends[part]; !ok {
+			return "", faults.Errorf("the stream of partition %d of topic '%s', or of a previous one, does not exist", part, s.topic.Topic)
+		}
+	}
+	b, err := json.Marshal(ends, json.Deterministic(true))
+	return string(b), faults.Wrap(err)
+}
+
+// Consumed reports whether the durable consumers have acknowledged all the messages before the end.
+// See [projection.Tracker].
+func (s *Subscriber[K]) Consumed(_ context.Context, projName, end string) (bool, error) {
+	ends := map[uint32]streamPosition{}
+	if err := json.Unmarshal([]byte(end), &ends); err != nil {
+		return false, faults.Errorf("parsing the end '%s' of topic '%s': %w", end, s.topic.Topic, err)
+	}
+	for part, pos := range ends {
+		stream, err := snats.ComposeTopic(s.topic.Topic, part)
+		if err != nil {
+			return false, faults.Wrap(err)
+		}
+		consumed, err := s.consumedStream(stream, s.consumerName(projName), pos)
+		if err != nil || !consumed {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func (s *Subscriber[K]) consumedStream(stream, name string, end streamPosition) (bool, error) {
+	if p := s.getProgress(stream, name); p != nil {
+		err := p.refresh()
+		if errors.Is(err, projection.ErrMessagesLost) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.created.Equal(end.Created) && p.handled+1 >= end.Next, nil
+	}
+
+	// It is consumed by other instances. The position of a consumer is only known to be of a message that it acknowledged
+	// if the stream still has that message. Otherwise, the server may have moved it over messages that were removed.
+	consumer, err := s.js.ConsumerInfo(stream, name)
+	if errors.Is(err, nats.ErrConsumerNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, faults.Errorf("getting consumer '%s' of stream '%s': %w", name, stream, err)
+	}
+	info, err := s.js.StreamInfo(stream)
+	if err != nil {
+		return false, faults.Errorf("getting stream '%s': %w", stream, err)
+	}
+	acked := consumer.AckFloor.Stream
+	return info.Created.Equal(end.Created) && acked+1 >= end.Next && (info.State.FirstSeq <= 1 || info.State.FirstSeq <= acked), nil
 }

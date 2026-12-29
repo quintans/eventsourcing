@@ -587,20 +587,22 @@ For a non-idempotent update such as incrementing a balance, implement `applyOnce
 1. Save the current position of the event bus, or the one from X ago (`CatchUpOptions.StartOffset`, default: 1 minute) if it comes first
 2. Consume all the events from the event store, saving the last consumed event ID as it goes. The ones from the last X are read at once
 3. Start consuming the event bus from the saved position
-4. On restart, continue from the last position in the event bus. If the event bus may no longer have all the events after it, replay from the event store again, starting where the last catchup ended
+4. On restart, continue from the last position in the event bus. If the event bus may no longer have all the events after it, replay from the event store again, starting 1 minute (`CatchUpOptions.RecoveryMargin`) before the last saved progress
 
 An event is published after it is committed, so what the replay does not see is after the saved position. It does not depend on the clocks, nor on how long the transactions take. The [design](docs/design/replay-to-live.md) has the details.
 
 - **Everything published during a replay is delivered again after it.** After a replay of 2 hours, it is 2 hours of events.
 - An interrupted replay continues exactly after its last saved event, and keeps the first position of the event bus.
 - **The event bus should keep the messages for longer than a replay takes.** If it removes messages after the saved position, a warning is logged and the replay continues X before its last saved event, with a new position. An event is missed if its transaction took longer than that.
-- **If the event bus removes messages that a running projection did not consume yet**, because it was too slow or stuck, a warning is logged, it stops consuming and catches up from the event store. As in a restart, the catchup starts where the last one ended, which can be long ago.
+- **If the event bus removes messages that a running projection did not consume yet**, because it was too slow or stuck, a warning is logged, it stops consuming and catches up from the event store.
+- **The progress of a live projection is saved every minute**, in the key-value store under `<projection>:<topic>#live`, so that a new catchup starts from a recent point. It is only saved when the projection has consumed everything that was in the event bus, in all the partitions and instances. If one is stuck, it does not advance.
+- **`RecoveryMargin` must be longer than an event takes to reach the event bus**, including a long transaction or a stopped forwarder, plus the difference between the clocks. An event that takes longer can be missed, if the event bus also removes its message before it is consumed. A larger margin only costs more repeated events in a recovery.
 - The events must be read from the primary database. A replica that is behind can miss events that were already published.
 - If the event store, the event bus or the key-value store fail, the projection keeps trying, continuing from its last saved event.
 
 With Kafka, the position is the committed offset of the consumer group. With NATS, it is a durable consumer for each partition, that is kept when the projection stops. Delete it if the projection is retired. If the stream removes old messages, a projection that has no acknowledged message left in the stream is replayed, since NATS does not tell if it missed any. For the same reason, a projection with several instances can be replayed if the stream removes messages less than 10 seconds after they are consumed.
 
-A custom `projection.Consumer` can implement `projection.Resumer` and `projection.Positioner` to do the same. Without the first, a restart replays if the last catchup is older than the catchup window (`CatchUpOptions.CatchUpWindow`, default: 3 days). To recover while it is running, it has to support `projection.WithLostHandler`. Without `Positioner`, the replay stops X ago and the event bus is consumed from 2×X ago, which can miss events if the clocks differ or a transaction takes too long.
+A custom `projection.Consumer` can implement `projection.Resumer` and `projection.Positioner` to do the same. Without the first, a restart replays if the last catchup is older than the catchup window (`CatchUpOptions.CatchUpWindow`, default: 3 days). To recover while it is running, it has to support `projection.WithLostHandler`. To save its progress while live, it has to implement `projection.Tracker`; otherwise, a new catchup starts where the last one ended. Without `Positioner`, the replay stops X ago and the event bus is consumed from 2×X ago, which can miss events if the clocks differ or a transaction takes too long.
 
 The overlap between the two sources is the reason a projection must be idempotent.
 
@@ -855,7 +857,7 @@ Breaking changes in the latest revision:
 - **A Kafka partition without a valid offset is consumed from its oldest message**, instead of the newest. With `NewSubscriberWithClient`, set `Consumer.Offsets.Initial` to `sarama.OffsetOldest` in the client.
 - **A projection receives again everything that was published during its replay**, instead of only the last 2 minutes. In return, it no longer misses events because of different clocks, long transactions or an interrupted replay. A projection that overwrites its state without checking the event ID or the version shows old values until it catches up. See [Replay](#replay).
 - **A projection that fails to start keeps trying**, instead of stopping, when the event store, the message bus or the key-value store fail.
-- **A running projection catches up again if the message bus removes messages before they are consumed**, instead of silently skipping them. While instances of an older release are still running, they can hide it by consuming the messages that are left.
+- **A running projection catches up again if the message bus removes messages before they are consumed**, instead of silently skipping them. It starts 1 minute before its last saved progress. A projection has none until a few minutes after the upgrade, and until then it starts where its last catchup ended. While instances of an older release are still running, they can hide it by consuming the messages that are left.
 - **A Kafka consumer that is running keeps trying after an error of the consumer group**, instead of stopping until the service is restarted.
 - **The last minute of a replay is read with a single query.** With many events per second, reduce `CatchUpOptions.StartOffset` to use less memory. Through gRPC, it has to fit in one response: `NewGrpcRepository` no longer limits its size to 4 MB, but its timeout may have to be raised.
 - `jsoncodec` no longer changes the global jsoniter configuration.

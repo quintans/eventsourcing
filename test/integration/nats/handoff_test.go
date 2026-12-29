@@ -104,3 +104,38 @@ func TestNATSReplayWhileWriting(t *testing.T) {
 		return newSubscriber(t, ctx, topic, 1, 2)
 	})
 }
+
+func TestNATSTracking(t *testing.T) {
+	t.Parallel()
+
+	topic := test.RandStr("tracking")
+	sinker, err := nats.NewSink[ids.AggID](&integration.MockKVStore{}, logger, topic, 2, natsUri)
+	require.NoError(t, err)
+	defer sinker.Close()
+	js := jetStream(t)
+
+	aggID := ids.New()
+	publish := func(kind string) {
+		e := &eventsourcing.Event[ids.AggID]{ID: eventid.New(), AggregateID: aggID, Kind: eventsourcing.Kind(kind)}
+		require.NoError(t, sinker.Sink(t.Context(), e, sink.Meta{ResumeToken: []byte("x")}))
+	}
+	expire := func() {
+		for _, part := range []uint32{1, 2} {
+			stream, err := nats.ComposeTopic(topic, part)
+			require.NoError(t, err)
+			require.NoError(t, js.PurgeStream(stream))
+		}
+	}
+	integration.Tracking(t, func(ctx context.Context) integration.TrackedConsumer { return newSubscriber(t, ctx, topic, 1, 2) }, publish, expire)
+
+	// the position of a consumer after messages were removed does not tell if it consumed them
+	ctx := t.Context()
+	other := newSubscriber(t, ctx, topic, 1)
+	expire()
+	end, err := other.End(ctx)
+	require.NoError(t, err)
+	require.Contains(t, end, `"2":`, "it includes the partitions of other instances")
+	ok, err := other.Consumed(ctx, "tracked", end)
+	require.NoError(t, err)
+	require.False(t, ok)
+}

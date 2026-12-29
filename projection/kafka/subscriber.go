@@ -76,6 +76,7 @@ var (
 	_ projection.Consumer[*ulid.ULID] = (*Subscriber[*ulid.ULID])(nil)
 	_ projection.Resumer              = (*Subscriber[*ulid.ULID])(nil)
 	_ projection.Positioner           = (*Subscriber[*ulid.ULID])(nil)
+	_ projection.Tracker              = (*Subscriber[*ulid.ULID])(nil)
 )
 
 type Subscriber[K eventsourcing.ID] struct {
@@ -271,6 +272,58 @@ func (s *Subscriber[K]) parsePosition(ctx context.Context, position string) (map
 		}
 	}
 	return offsets, nil
+}
+
+// End returns, as JSON, the end of each partition. See [projection.Tracker].
+func (s *Subscriber[K]) End(ctx context.Context) (string, error) {
+	partitions, err := s.partitions()
+	if err != nil {
+		return "", err
+	}
+	ends := map[int32]int64{}
+	for _, p := range partitions {
+		ends[p], err = s.getOffset(ctx, p, sarama.OffsetNewest)
+		if err != nil {
+			return "", faults.Errorf("getting newest offset of partition %d: %w", p, err)
+		}
+	}
+	b, err := json.Marshal(ends, json.Deterministic(true))
+	return string(b), faults.Wrap(err)
+}
+
+// Consumed reports whether the consumer group has committed all the messages before the end. See [projection.Tracker].
+func (s *Subscriber[K]) Consumed(_ context.Context, projName, end string) (bool, error) {
+	ends := map[int32]int64{}
+	if err := json.Unmarshal([]byte(end), &ends); err != nil {
+		return false, faults.Errorf("parsing the end '%s' of topic '%s': %w", end, s.topic, err)
+	}
+	gID := groupID(projName, s.topic)
+	// it is not closed because that would close the client
+	admin, err := sarama.NewClusterAdminFromClient(s.client)
+	if err != nil {
+		return false, faults.Errorf("creating Kafka admin: %w", err)
+	}
+	committed, err := admin.ListConsumerGroupOffsets(gID, map[string][]int32{s.topic: slices.Collect(maps.Keys(ends))})
+	if err != nil {
+		return false, faults.Errorf("getting offsets of consumer group '%s': %w", gID, err)
+	}
+	for p, offset := range ends {
+		if offset == 0 {
+			continue
+		}
+		block := committed.GetBlock(s.topic, p)
+		if block == nil {
+			return false, nil
+		}
+		if !errors.Is(block.Err, sarama.ErrNoError) {
+			return false, faults.Errorf("getting offset of consumer group '%s' for partition %d: %w", gID, p, block.Err)
+		}
+		// The offsets can be trusted, since a consumer stops instead of skipping messages. Without a commit it is -1
+		if block.Offset < offset {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // CanResume reports whether every partition has a committed offset for the projection

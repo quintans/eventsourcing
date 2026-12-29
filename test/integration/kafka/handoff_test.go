@@ -80,3 +80,26 @@ func TestKafkaReplayWhileWriting(t *testing.T) {
 		return newSubscriber(t, ctx, topic)
 	})
 }
+
+func TestKafkaTracking(t *testing.T) {
+	t.Parallel()
+
+	f := newOffsetsFixture(t)
+	// nothing is published to the second partition
+	require.NoError(t, f.admin.CreatePartitions(f.topic, 2, nil, false))
+	require.Eventually(t, func() bool {
+		_ = f.client.RefreshMetadata(f.topic)
+		partitions, err := f.client.Partitions(f.topic)
+		return err == nil && len(partitions) == 2
+	}, 20*time.Second, 100*time.Millisecond)
+
+	integration.Tracking(t,
+		func(ctx context.Context) integration.TrackedConsumer { return newSubscriber(t, ctx, f.topic) },
+		func(kind string) { f.publish(0, kind) },
+		func() {
+			end, err := f.client.GetOffset(f.topic, 0, sarama.OffsetNewest)
+			require.NoError(t, err)
+			require.NoError(t, f.admin.DeleteRecords(f.topic, map[int32]int64{0: end}))
+		},
+	)
+}

@@ -47,6 +47,8 @@ type resumeKV struct {
 //
 // Catchup resumes from the earliest saved split position. Handlers must
 // tolerate redelivery during recovery and the transition to live consumption.
+// While it is live, the progress is also saved periodically, if the subscriber is a [Tracker]. If the message bus loses
+// messages that the projection needs, the catchup starts from there, less [CatchUpOptions.RecoveryMargin].
 // If the subscriber is a [Positioner], everything that is published during the catchup is delivered again after it.
 func Project[K eventsourcing.ID](
 	logger *slog.Logger,
@@ -76,6 +78,9 @@ func Project[K eventsourcing.ID](
 			if projection.CatchUpOptions().CatchUpWindow < 0 {
 				return faults.New("catchup window must be positive")
 			}
+			if projection.CatchUpOptions().RecoveryMargin < 0 {
+				return faults.New("recovery margin must be positive")
+			}
 			run := func(recovering bool) error {
 				// stops whatever is left of this run before the next one
 				ctx, cancel := context.WithCancel(ctx)
@@ -89,10 +94,11 @@ func Project[K eventsourcing.ID](
 					default:
 					}
 				}
+				recorder := &liveRecorder[K]{Projection: projection}
 				err := retryForever(
 					ctx,
 					func() error {
-						return resume(ctx, logger, lockerFactory, esRepo, topic, catchupSplits, subscriber, projection, resumeStore, recovering, onLost)
+						return resume(ctx, logger, lockerFactory, esRepo, topic, catchupSplits, subscriber, recorder, resumeStore, recovering, onLost)
 					},
 					func(err error, wait time.Duration) {
 						logger.Error("Failed to start the projection. Trying again", "wait", wait, log.Err(err))
@@ -100,6 +106,21 @@ func Project[K eventsourcing.ID](
 				)
 				if err != nil {
 					return err
+				}
+				if bus, ok := subscriber.(Tracker); ok {
+					live := liveProgress{
+						logger:      logger,
+						bus:         bus,
+						latest:      recorder.latest,
+						projection:  projection.Name(),
+						topic:       topic,
+						resumeStore: resumeStore,
+						margin:      recoveryMargin(projection.CatchUpOptions()),
+					}
+					var wg sync.WaitGroup
+					wg.Go(func() { live.run(ctx) })
+					defer wg.Wait()
+					defer cancel()
 				}
 				select {
 				case err := <-lost:
@@ -219,6 +240,14 @@ func resume[K eventsourcing.ID](
 		if resumable {
 			logger.Info("There is nothing to catchup. Starting consumer from the last position")
 			return startConsuming(workerCtx, name, nil, subscriber, projection, WithLostHandler[K](onLost))
+		}
+		// Only here. An interrupted catchup has to continue from its own progress.
+		live, err := savedLiveProgress(catchupCtx, resumeStore, projection.Name(), topic)
+		if err != nil {
+			return err
+		}
+		if live.Compare(after) > 0 {
+			after = live
 		}
 		logger.Info("The message bus may no longer have all the events since the last position. Catching up", "after", after)
 	}

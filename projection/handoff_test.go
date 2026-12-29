@@ -58,8 +58,11 @@ func (r *writtenRepo) commit(events ...*eventsourcing.Event[ulid.ULID]) {
 }
 
 func (r *writtenRepo) GetEvents(_ context.Context, after, until eventid.EventID, limit int, filter store.Filter) ([]*eventsourcing.Event[ulid.ULID], error) {
-	if r.onRead != nil {
-		if err := r.onRead(after); err != nil {
+	r.mu.Lock()
+	onRead := r.onRead
+	r.mu.Unlock()
+	if onRead != nil {
+		if err := onRead(after); err != nil {
 			return nil, err
 		}
 	}
@@ -150,6 +153,19 @@ func (b *fakeBus) CanResume(context.Context, string) (bool, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.committed >= b.first, nil
+}
+
+func (b *fakeBus) End(context.Context) (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return strconv.Itoa(len(b.messages)), nil
+}
+
+func (b *fakeBus) Consumed(_ context.Context, _, end string) (bool, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	next, err := strconv.Atoi(end)
+	return b.committed >= next, err
 }
 
 func (b *fakeBus) StartConsumer(ctx context.Context, startTime *time.Time, _ string, handler ConsumerHandler[ulid.ULID], options ...ConsumerOption[ulid.ULID]) error {
@@ -319,6 +335,8 @@ func (f *handoffFixture) interrupt() Token {
 // readsAfter records from where the event store is read.
 func (f *handoffFixture) readsAfter() *[]eventid.EventID {
 	reads := &[]eventid.EventID{}
+	f.repo.mu.Lock()
+	defer f.repo.mu.Unlock()
 	f.repo.onRead = func(after eventid.EventID) error {
 		*reads = append(*reads, after)
 		return nil
@@ -467,6 +485,108 @@ func TestHandoffRecoversLostMessages(t *testing.T) {
 	})
 }
 
+// write saves an event and publishes it.
+func (f *handoffFixture) write(id time.Time) *eventsourcing.Event[ulid.ULID] {
+	e := eventAt(id)
+	f.repo.commit(e)
+	f.bus.publish(time.Now(), e)
+	return e
+}
+
+func (f *handoffFixture) liveProgress() eventid.EventID {
+	f.t.Helper()
+	id, err := savedLiveProgress(f.t.Context(), f.tokens, "balances", "accounts")
+	require.NoError(f.t, err)
+	return id
+}
+
+// A projection that has been live for long recovers from a recent point, and not from its last catchup.
+func TestLiveProgressIsWhereTheRecoveryStarts(t *testing.T) {
+	for name, restart := range map[string]bool{"running": false, "restarted": true} {
+		t.Run(name, func(t *testing.T) {
+			virtualTime(t, func(t *testing.T) {
+				f := newHandoffFixture(t)
+				stop := f.start()
+				elapse(time.Minute)
+				old := f.write(time.Now())
+				for range 48 {
+					time.Sleep(30 * time.Minute)
+					f.write(time.Now())
+				}
+				elapse(5 * time.Minute)
+				last := f.repo.events[len(f.repo.events)-1]
+				require.Equal(t, last.ID.Time().Add(-time.Minute), f.liveProgress().Time())
+				require.Len(t, f.proj.handled(), 49)
+
+				stuck := eventAt(time.Now())
+				f.proj.setFailOn(stuck.ID)
+				f.repo.commit(stuck)
+				f.bus.publish(time.Now(), stuck)
+				time.Sleep(3 * time.Hour)
+				// it took 30 seconds longer to be published, after others with later IDs
+				late := f.write(last.ID.Time().Add(-30 * time.Second))
+				time.Sleep(time.Minute)
+				if restart {
+					stop()
+				}
+				f.bus.expire(time.Now())
+				reads := f.readsAfter()
+				f.proj.setFailOn(eventid.Zero)
+				if restart {
+					stop = f.start()
+				}
+				elapse(time.Minute)
+				defer stop()
+
+				f.requireHandled(MessageKindCatchup, stuck)
+				f.requireHandled(MessageKindCatchup, late)
+				f.requireDone()
+				require.WithinDuration(t, last.ID.Time().Add(-time.Minute), (*reads)[0].Time(), time.Minute)
+				for _, m := range f.proj.handled() {
+					require.False(t, m.Message.ID == old.ID && m.Meta.Kind == MessageKindCatchup, "it was too long ago")
+				}
+			})
+		})
+	}
+}
+
+// The progress does not go past an event that is waiting, whatever was handled.
+func TestLiveProgressWaitsForWhatIsNotConsumed(t *testing.T) {
+	virtualTime(t, func(t *testing.T) {
+		f := newHandoffFixture(t)
+		defer f.start()()
+		f.write(time.Now())
+		elapse(5 * time.Minute)
+		progress := f.liveProgress()
+		require.False(t, progress.IsZero())
+
+		// as when another partition continues
+		f.write(time.Now())
+		stuck := eventAt(time.Now().Add(time.Second))
+		f.proj.setFailOn(stuck.ID)
+		f.repo.commit(stuck)
+		f.bus.publish(time.Now(), stuck)
+		elapse(5 * time.Hour)
+		require.Equal(t, progress, f.liveProgress())
+
+		f.proj.setFailOn(eventid.Zero)
+		elapse(5 * time.Minute)
+		require.Equal(t, stuck.ID.Time().Add(-time.Minute), f.liveProgress().Time())
+	})
+}
+
+// The clock of a writer cannot move the progress to the future.
+func TestLiveProgressIsNotInTheFuture(t *testing.T) {
+	virtualTime(t, func(t *testing.T) {
+		f := newHandoffFixture(t)
+		defer f.start()()
+		f.write(time.Now().AddDate(1, 0, 0))
+		elapse(5 * time.Minute)
+		require.False(t, f.liveProgress().IsZero())
+		require.True(t, f.liveProgress().Time().Before(time.Now().Add(-time.Minute)))
+	})
+}
+
 // lossyConsumer reports that it lost messages in its first start, and cannot tell if it can resume.
 type lossyConsumer struct {
 	mu     sync.Mutex
@@ -579,7 +699,7 @@ func simulateHandoff(t *testing.T, seed uint64, long bool, retention time.Durati
 	)
 	repo, bus, tokens := &writtenRepo{}, newFakeBus(), &tokenStore{}
 	proj := slowProjection{
-		recordingProjection: &recordingProjection{options: CatchUpOptions{BatchSize: 3}},
+		recordingProjection: &recordingProjection{options: CatchUpOptions{BatchSize: 3, RecoveryMargin: 2 * time.Minute}},
 		delay:               func() time.Duration { return upTo(8 * time.Second) },
 	}
 	forwarderClock := upTo(20*time.Minute) - 10*time.Minute

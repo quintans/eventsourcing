@@ -98,7 +98,22 @@ Progress is saved only while reading the pages. If the last part is interrupted,
 - **Event store, bus or resume store, before the switch:** try again, with a growing interval, continuing from the saved progress.
 - **Handler, during the replay:** retry the same event, with a growing interval, until it succeeds or the projection is stopped. It is what happens after the switch.
 - **Messages lost after the switch:** the consumer stops, instead of skipping them, and tells the projection, which does what it does in a restart: if the bus still has everything after the last position it resumes, otherwise it starts another catchup. With several instances, each one that notices it stops, one does the catchup, and the others check again after it.
+- **Where a new catchup starts:** at the [progress of the live projection](#progress-of-a-live-projection), instead of where the last catchup ended, which can be months ago.
 - **Another instance is replaying:** the lock of the catchup is kept until the bus accepts the position, as today.
+
+### Progress of a live projection
+
+Messages do not arrive in the order of the IDs, and one partition can be stuck while the others continue. So the last handled event does not tell that the ones before it were handled. Every minute, an instance of the projection:
+
+1. takes note of the latest event it handled, and then of the end of the bus in all the partitions;
+2. from then on, checks if the projection has consumed everything until that end, whatever the instance;
+3. when it has, saves the event, less a margin (`RecoveryMargin`, 1 minute by default), and starts again.
+
+What was not in the bus at step 1 was published later. It can only have an ID before the saved one if it took longer than the margin to reach the bus, or if the clocks differ by more than that. Even then, it is only missed if the bus also removes its message before it is consumed. If the forwarder stops, no newer events are handled and the progress does not advance. The exception is having several forwarders, when only some of them stop.
+
+A larger margin only costs repeated events, and only in a recovery. It should be raised if there are transactions of more than 1 minute, or several forwarders that can stop separately.
+
+The progress has its own key, `<projection>:<topic>#live`, because the tokens belong to the catchup. It is only used when a new catchup starts. An interrupted one continues from its own progress.
 
 ## API
 
@@ -126,6 +141,16 @@ func WithLostHandler[K eventsourcing.ID](lost func(error)) ConsumerOption[K]
 var ErrPositionExpired = errors.New("the message bus no longer has the position")
 ```
 
+```go
+// Tracker is implemented by a Consumer that can tell what a projection has already consumed.
+type Tracker interface {
+	// End returns the current end of all the partitions, including the ones consumed by other instances.
+	End(ctx context.Context) (string, error)
+	// Consumed reports whether the projection, in any of its instances, consumed all the messages before the end.
+	Consumed(ctx context.Context, projectionName, end string) (bool, error)
+}
+```
+
 `Projection`, `Project` and the databases keep their interfaces. `CatchUpWindow` is used only by consumers without `Positioner`.
 
 | | Kafka | NATS |
@@ -137,6 +162,8 @@ var ErrPositionExpired = errors.New("the message bus no longer has the position"
 | Lost after the switch | The group has an offset, but the client did not start from it because it is invalid. Or there is no offset and the partition no longer has its first message | The stream no longer has the message after the last one known to be handled |
 
 In NATS, a gap in the sequences is not enough, because other instances may have handled the missing ones, and the server moves the position of the consumer over removed messages. Each instance keeps the last sequence that it knows to be handled. It is updated with the messages it handles and, every 10 seconds or when there is a gap, with the position of the consumer, which is only trusted if the stream still has the message after the known one. In doubt, the messages are considered lost.
+
+To know what was consumed, Kafka has the committed offsets of the group and NATS the acknowledged position of the durable consumers, with the same care about removed messages.
 
 The position is saved in the same `KVStore` as the resume tokens, under `<projection>:<topic>#position`. It is replaced at the start of every new catchup. The tokens do not change, so an older release can still read them.
 
@@ -181,3 +208,4 @@ Each step is a pull request that is useful without the next ones.
 1. **What is published during the replay can be delivered again.** It is what allows the clocks to be ignored.
 2. **A restart continues exactly from the last saved progress**, without a margin, because the first position of the bus is kept.
 3. **If the position expires during a replay, the replay continues 1 minute before its last saved progress.** Starting again would not miss the events of long transactions, but it might never finish if the replay takes longer than the retention.
+4. **A live projection saves its progress, and a new catchup starts from there with a margin.** Unlike an interrupted replay, there is no kept position of the bus that makes the margin unnecessary.
