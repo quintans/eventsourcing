@@ -438,6 +438,21 @@ func TestFeedForwardsTheStoredEventsAsTheyAre(t *testing.T) {
 	}
 }
 
+func TestFeedStartTime(t *testing.T) {
+	f := newRecoveryFixture(t)
+	id := f.create(t, t.Context())
+	time.Sleep(10 * time.Millisecond)
+	start := time.Now()
+	time.Sleep(10 * time.Millisecond)
+	f.deposit(t, id)
+
+	stop := f.run(t, nil, mysql.WithFeedStartTime[ids.AggID](start))
+	f.requireVersions(t, 2)
+	f.deposit(t, id)
+	f.requireVersions(t, 2, 3)
+	stop()
+}
+
 // binlogEnd returns the end of the binlog, as the resume token of an older release.
 func binlogEnd(t *testing.T, db *sqlx.DB) encoding.Base64 {
 	t.Helper()

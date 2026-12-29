@@ -566,6 +566,10 @@ The MySQL feed reads from the binlog, and the server removes its old files. If t
 
 The position is the name of a binlog file and an offset. If the database moves to another server, or its binlog is reset, a file with the same name can exist with other content, and the feed does not notice it. In that case, delete the resume tokens of the feed, and it forwards all the stored events again.
 
+The MongoDB feed reads from a change stream, which only has the events that are still in the oplog of the server. If the feed has no position, or if the server no longer has it, because the feed was stopped for too long, the feed first forwards the stored events that are missing, and then opens the change stream. It starts two minutes before the last forwarded event (`mongodb.WithFeedSafetyMargin`), so recent events can be forwarded again. The margin must be longer than a transaction takes.
+
+A new feed forwards all the stored events. To leave out the old ones, for instance because the message bus already has them, set the time of the first event with `WithFeedStartTime`, which the three feeds have. It is only used while the feed has not forwarded any event.
+
 #### Rebuilding a projection
 
 If a projection needs to be rebuilt, due to a breaking change, the best strategy is to create a **new** projection, replay all events, and switch to it when the catchup is done. This way there is never downtime for a projection.
@@ -871,6 +875,7 @@ Breaking changes in the latest revision:
 - **The MySQL feed forwards the stored events when the server does not have its position in the binlog**, including all the existing events on its first run, instead of skipping the ones that are no longer in the binlog, or failing. Its user needs select permission on the events table and `REPLICATION CLIENT`. Its resume tokens now include an event ID. Tokens saved by older releases are accepted, but if their position is lost all the events are forwarded again. An older release cannot read the new tokens.
 - **The MySQL feed delivers the same `CreatedAt` that the event store returns.** It was wrong for the events read from the binlog, unless the feed and the database server had the same time zone. The messages already published are not corrected.
 - **The MySQL feed only reads its own events table.** It also forwarded the events of the tables with a longer name, such as `events_old`, and of the ones with the same name in other databases of the server. `DBConfig.Database` is now mandatory.
+- **The MongoDB feed forwards the stored events when the server does not have its position in the oplog**, including all the existing events on its first run, instead of failing, or skipping the ones that are no longer in the oplog. Its user needs read permission on the events collection. Its resume tokens now include an event ID. Tokens saved by older releases are accepted, but if their position is gone all the events are forwarded again. An older release cannot read the new tokens.
 
 ### Adding the idempotency key to a large events table
 

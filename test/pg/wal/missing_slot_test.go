@@ -269,3 +269,19 @@ func TestFeedDeliversTheMetadata(t *testing.T) {
 	}
 	stop()
 }
+
+func TestFeedStartTime(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	id := f.create(t, t.Context())
+	time.Sleep(10 * time.Millisecond)
+	start := time.Now()
+	time.Sleep(10 * time.Millisecond)
+	f.deposit(t, id)
+
+	stop := f.run(t, nil, postgresql.WithFeedStartTime[ids.AggID](start))
+	f.requireVersions(t, 2)
+	f.deposit(t, id)
+	f.requireVersions(t, 2, 3)
+	stop()
+}
