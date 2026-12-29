@@ -68,6 +68,9 @@ type fakeClient struct {
 	calls int
 }
 
+func (*fakeClient) RefreshMetadata(...string) error    { return nil }
+func (*fakeClient) Partitions(string) ([]int32, error) { return []int32{0}, nil }
+
 // GetOffset returns the errors, one per call, and then the offset 7
 func (c *fakeClient) GetOffset(string, int32, int64) (int64, error) {
 	c.calls++
@@ -83,7 +86,7 @@ func TestPositionsWaitsForLeader(t *testing.T) {
 		sarama.ErrLeaderNotAvailable,
 		sarama.ErrNotLeaderForPartition,
 	}}
-	sub := &Subscriber[ulid.ULID]{client: client, topic: "accounts", partitions: []int32{0}}
+	sub := &Subscriber[ulid.ULID]{client: client, topic: "accounts"}
 
 	pos, err := sub.positions(t.Context(), time.Now())
 	require.NoError(t, err)
@@ -93,7 +96,7 @@ func TestPositionsWaitsForLeader(t *testing.T) {
 
 func TestPositionsFailsOnOtherErrors(t *testing.T) {
 	client := &fakeClient{errs: []error{sarama.ErrTopicAuthorizationFailed}}
-	sub := &Subscriber[ulid.ULID]{client: client, topic: "accounts", partitions: []int32{0}}
+	sub := &Subscriber[ulid.ULID]{client: client, topic: "accounts"}
 
 	_, err := sub.positions(t.Context(), time.Now())
 	require.ErrorIs(t, err, sarama.ErrTopicAuthorizationFailed)
@@ -104,9 +107,36 @@ func TestPositionsStopsWaitingWhenCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	client := &fakeClient{errs: []error{sarama.ErrLeaderNotAvailable, sarama.ErrLeaderNotAvailable}}
-	sub := &Subscriber[ulid.ULID]{client: client, topic: "accounts", partitions: []int32{0}}
+	sub := &Subscriber[ulid.ULID]{client: client, topic: "accounts"}
 
 	_, err := sub.positions(ctx, time.Now())
 	require.Error(t, err)
 	require.Less(t, client.calls, 3)
+}
+
+// Once it has started, an error of the group does not stop the consumer for good.
+func TestConsumerKeepsTryingAfterStarting(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	again := make(chan struct{})
+	calls := 0
+	group := &fakeGroup{closed: make(chan struct{}), consume: func(ctx context.Context, h sarama.ConsumerGroupHandler) error {
+		calls++
+		if calls == 1 {
+			return h.Setup(nil)
+		}
+		if calls <= 3 {
+			return errors.New("broker is down")
+		}
+		close(again)
+		<-ctx.Done()
+		return nil
+	}}
+	consumer := Consumer[ulid.ULID]{logger: slog.Default(), ready: make(chan error, 1)}
+	require.NoError(t, consumer.start(ctx, group))
+	select {
+	case <-again:
+	case <-ctx.Done():
+		t.Fatal("it gave up")
+	}
 }
