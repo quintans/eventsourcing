@@ -870,6 +870,7 @@ Breaking changes in the latest revision:
 - **The PostgreSQL feed forwards the stored events when its replication slot is missing**, including all the existing events on its first run. It needs PostgreSQL 12 or later and select permission on the events table. Its resume tokens now include an event ID. Tokens saved by older releases are accepted, but if the slot is missing all the events are forwarded again. An older release cannot read the new tokens.
 - **The MySQL feed forwards the stored events when the server does not have its position in the binlog**, including all the existing events on its first run, instead of skipping the ones that are no longer in the binlog, or failing. Its user needs select permission on the events table and `REPLICATION CLIENT`. Its resume tokens now include an event ID. Tokens saved by older releases are accepted, but if their position is lost all the events are forwarded again. An older release cannot read the new tokens.
 - **The MySQL feed delivers the same `CreatedAt` that the event store returns.** It was wrong for the events read from the binlog, unless the feed and the database server had the same time zone. The messages already published are not corrected.
+- **The MySQL feed only reads its own events table.** It also forwarded the events of the tables with a longer name, such as `events_old`, and of the ones with the same name in other databases of the server. `DBConfig.Database` is now mandatory.
 
 ### Adding the idempotency key to a large events table
 

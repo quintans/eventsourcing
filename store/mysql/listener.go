@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -102,6 +103,9 @@ func NewFeed[K eventsourcing.ID, PK eventsourcing.IDPt[K]](logger *slog.Logger, 
 	for _, o := range opts {
 		o(feed)
 	}
+	if config.Database == "" {
+		return nil, faults.New("the database of the events table is missing")
+	}
 	if feed.safetyMargin < 0 {
 		return nil, faults.Errorf("the safety margin cannot be negative, got %s", feed.safetyMargin)
 	}
@@ -185,7 +189,17 @@ func (f *Feed[K, PK]) Run(ctx context.Context) error {
 			bf = backfill{}
 		}
 
-		c, err := f.newCanal()
+		// some servers write the names to the binlog in lower case, whatever the ones in the configuration are
+		var lowerCase int
+		if err := db.QueryRowContext(ctx, "SELECT @@lower_case_table_names").Scan(&lowerCase); err != nil {
+			// shutting down
+			if ctx.Err() != nil {
+				return nil
+			}
+			return faults.Errorf("getting how the server compares the names of the tables: %w", err)
+		}
+
+		c, err := f.newCanal(tableFilter(f.config.Database, f.eventsTable, lowerCase != 0))
 		if err != nil {
 			return err
 		}
@@ -239,7 +253,7 @@ func (f *Feed[K, PK]) Run(ctx context.Context) error {
 	}, b)
 }
 
-func (f *Feed[K, PK]) newCanal() (*canal.Canal, error) {
+func (f *Feed[K, PK]) newCanal(tableRegex string) (*canal.Canal, error) {
 	cfg := canal.NewDefaultConfig()
 	buf := make([]byte, 4)
 	_, err := rand.Read(buf)
@@ -262,10 +276,19 @@ func (f *Feed[K, PK]) newCanal() (*canal.Canal, error) {
 	cfg.MaxReconnectAttempts = 1
 	// cfg.Dump.Where = `"id='0'"`
 
-	cfg.IncludeTableRegex = []string{".*\\." + f.eventsTable}
+	cfg.IncludeTableRegex = []string{tableRegex}
 
 	c, err := canal.NewCanal(cfg)
 	return c, faults.Wrap(err)
+}
+
+// tableFilter returns the regular expression that only matches the table, as <database>.<table>.
+func tableFilter(database, table string, ignoreCase bool) string {
+	filter := "^" + regexp.QuoteMeta(database+"."+table) + "$"
+	if ignoreCase {
+		filter = "(?i)" + filter
+	}
+	return filter
 }
 
 type binlogHandler[K eventsourcing.ID, PK eventsourcing.IDPt[K]] struct {
