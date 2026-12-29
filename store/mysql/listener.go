@@ -131,12 +131,23 @@ func (f *Feed[K, PK]) Run(ctx context.Context) error {
 	b := backoff.NewExponentialBackOff()
 	b.MaxElapsedTime = f.backoffMaxElapsedTime
 
+	// it only connects when it is used
+	db, err := f.openDB()
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	clock := &serverClock{db: db}
+
 	blh := &binlogHandler[K, PK]{
 		logger:  f.logger,
 		sinker:  f.sinker,
 		pos:     pos,
 		backoff: b,
 		filter:  f.filter,
+		toStoreTime: func(t time.Time) (time.Time, error) {
+			return clock.convert(ctx, t)
+		},
 	}
 
 	// the canal being run, so that it can be closed when the context is done
@@ -244,6 +255,8 @@ func (f *Feed[K, PK]) newCanal() (*canal.Canal, error) {
 	cfg.ReadTimeout = 300 * time.Millisecond
 	cfg.Flavor = f.flavour
 	cfg.Dump.ExecutionPath = ""
+	// the default is the time zone of this process
+	cfg.TimestampStringLocation = time.UTC
 	// The syncer tries once to recover a broken connection. If it cannot, the feed takes over,
 	// with its backoff, and gives up when the backoff is exhausted, instead of silently retrying forever.
 	cfg.MaxReconnectAttempts = 1
@@ -264,6 +277,8 @@ type binlogHandler[K eventsourcing.ID, PK eventsourcing.IDPt[K]] struct {
 	pos     position
 	backoff *backoff.ExponentialBackOff
 	filter  *store.Filter
+	// toStoreTime converts a time in the binlog to the one that the store returns
+	toStoreTime func(time.Time) (time.Time, error)
 	// forwarded has the stored events, newer than forwardedAfter, that were forwarded by the backfill.
 	// They are skipped if they are also in the binlog.
 	forwarded      map[eventid.EventID]struct{}
@@ -317,6 +332,13 @@ func (h *binlogHandler[K, PK]) OnRow(e *canal.RowsEvent) (err error) {
 		if err != nil {
 			return faults.Errorf("event '%s': %w", id, err)
 		}
+		createdAt := r.getAsTimeDate("created_at")
+		if !createdAt.IsZero() {
+			createdAt, err = h.toStoreTime(createdAt)
+			if err != nil {
+				return faults.Errorf("event '%s': %w", id, err)
+			}
+		}
 		event := &eventsourcing.Event[K]{
 			ID:               id,
 			AggregateID:      *aggID,
@@ -327,7 +349,7 @@ func (h *binlogHandler[K, PK]) OnRow(e *canal.RowsEvent) (err error) {
 			Body:             r.getStringAsBytes("body"),
 			Discriminator:    disc,
 			Metadata:         meta,
-			CreatedAt:        r.getAsTimeDate("created_at"),
+			CreatedAt:        createdAt,
 			Migrated:         r.getAsBool("migrated"),
 		}
 		// we check the first because all the rows are for the same transaction,
