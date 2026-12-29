@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jmoiron/sqlx"
 	"github.com/stretchr/testify/require"
 
 	"github.com/quintans/eventsourcing"
@@ -25,7 +26,16 @@ func TestTransferProcess(t *testing.T) {
 	t.Parallel()
 
 	eventsTable := test.RandStr("events")
-	repo, err := mysql.NewStoreWithURL(dbConfig.URL(), mysql.WithEventsTable[ids.AggID](eventsTable))
+	db, err := sqlx.Open("mysql", dbConfig.URL())
+	require.NoError(t, err)
+	defer db.Close()
+	deadlines, err := transfer.NewSQLDeadlines(t.Context(), db, test.RandStr("deadlines"))
+	require.NoError(t, err)
+	repo, err := mysql.NewStoreWithURL(
+		dbConfig.URL(),
+		mysql.WithEventsTable[ids.AggID](eventsTable),
+		mysql.WithTxHandler(transfer.DeadlineHandler(deadlines, time.Hour)),
+	)
 	require.NoError(t, err)
 	accounts, err := eventsourcing.NewEventStore[*transfer.Account](repo, transfer.NewCodec())
 	require.NoError(t, err)
@@ -55,6 +65,11 @@ func TestTransferProcess(t *testing.T) {
 	from, to, closed := open(100), open(0), open(0)
 	require.NoError(t, accounts.Update(ctx, closed, func(a *transfer.Account) (*transfer.Account, error) { return a, a.Close() }))
 
+	// the process took too long to start for this one
+	expired, err := process.Request(ctx, from, to, 10)
+	require.NoError(t, err)
+	require.NoError(t, process.ExpireOverdue(ctx, deadlines, time.Now().Add(2*time.Hour)))
+
 	// one is requested before the process starts
 	first, err := process.Request(ctx, from, to, 30)
 	require.NoError(t, err)
@@ -73,6 +88,7 @@ func TestTransferProcess(t *testing.T) {
 
 	for id, want := range map[ids.AggID]transfer.Status{
 		first:    transfer.Completed,
+		expired:  transfer.Failed,
 		refunded: transfer.Failed,
 		refused:  transfer.Failed,
 	} {
@@ -86,4 +102,7 @@ func TestTransferProcess(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want, a.Balance())
 	}
+	overdue, err := deadlines.Overdue(ctx, time.Now().Add(2*time.Hour))
+	require.NoError(t, err)
+	require.Empty(t, overdue)
 }

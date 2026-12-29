@@ -89,19 +89,27 @@ func (a *Account) Close() error {
 func (a *Account) Debit(transferID ids.AggID, money int64) error {
 	switch {
 	case a.closed:
-		return a._reg.ApplyChange(&DebitRefused{TransferID: transferID, Reason: "the account is closed"})
+		return a.refuseDebit(transferID, "the account is closed")
 	case a.balance < money:
-		return a._reg.ApplyChange(&DebitRefused{TransferID: transferID, Reason: "insufficient balance"})
+		return a.refuseDebit(transferID, "insufficient balance")
 	}
 	return a._reg.ApplyChange(&MoneyDebited{TransferID: transferID, Money: money})
+}
+
+func (a *Account) refuseDebit(transferID ids.AggID, reason string) error {
+	return a._reg.ApplyChange(&DebitRefused{TransferID: transferID, Reason: reason})
 }
 
 // Credit receives the money of a transfer.
 func (a *Account) Credit(transferID ids.AggID, money int64) error {
 	if a.closed {
-		return a._reg.ApplyChange(&CreditRefused{TransferID: transferID, Reason: "the destination is closed"})
+		return a.refuseCredit(transferID, "the destination is closed")
 	}
 	return a._reg.ApplyChange(&MoneyCredited{TransferID: transferID, Money: money})
+}
+
+func (a *Account) refuseCredit(transferID ids.AggID, reason string) error {
+	return a._reg.ApplyChange(&CreditRefused{TransferID: transferID, Reason: reason})
 }
 
 // Refund returns the money of a transfer that failed. It cannot be refused, even if the account was closed meanwhile.

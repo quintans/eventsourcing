@@ -332,8 +332,9 @@ func (p *Process) Handle(ctx context.Context, msg projection.Message[ids.AggID])
 - Change only one aggregate for each event, with an [idempotency key](#idempotent-changes), so that every step can be repeated after a crash.
 - Keep the state of the process in an aggregate of its own, whose events are the decisions.
 - When a step is refused, save the refusal as an event and undo the previous steps with new changes.
+- If an answer can take too long, save a deadline with a [transaction handler](#consistent-projections), and have a periodic job refuse the step with the same idempotency key.
 
-The full example, with a refund, is in [examples/transfer](./examples/transfer/README.md).
+The full example, with a refund and deadlines, is in [examples/transfer](./examples/transfer/README.md).
 
 ### Outbox and Polling
 
