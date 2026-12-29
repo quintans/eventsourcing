@@ -56,6 +56,17 @@ func WithFeedBackoffMaxElapsedTime[K eventsourcing.ID, PK eventsourcing.IDPt[K]]
 	}
 }
 
+// WithFeedStartTime sets the time from which the stored events are forwarded by a new feed, which has no resume token.
+// The default is to forward all of them. The events that are saved after the feed starts are always forwarded.
+//
+// Use a fixed time, such as the one of the deployment. Until the first event is forwarded there is no resume token,
+// so with the current time, the events saved while the feed is stopped would be missed.
+func WithFeedStartTime[K eventsourcing.ID, PK eventsourcing.IDPt[K]](start time.Time) FeedOption[K, PK] {
+	return func(p *Feed[K, PK]) {
+		p.startTime = start
+	}
+}
+
 func WithFeedFilter[K eventsourcing.ID, PK eventsourcing.IDPt[K]](filter *store.Filter) FeedOption[K, PK] {
 	return func(p *Feed[K, PK]) {
 		p.filter = filter
@@ -70,6 +81,7 @@ type Feed[K eventsourcing.ID, PK eventsourcing.IDPt[K]] struct {
 	totalSlots            int
 	backoffMaxElapsedTime time.Duration
 	safetyMargin          time.Duration
+	startTime             time.Time
 	sinker                sink.Sinker[K]
 	filter                *store.Filter
 }

@@ -31,6 +31,11 @@ func NewOutboxStore[K eventsourcing.ID](db *sqlx.DB, tableName string, eventsRep
 		eventsRepo: eventsRepo,
 	}
 
+	// creating it needs a permission that the user may not have, even if it exists
+	if _, err := db.Exec(fmt.Sprintf("SELECT id FROM %s WHERE 1 = 0", tableName)); err == nil {
+		return r, nil
+	}
+
 	query := fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (id VARCHAR (50) PRIMARY KEY)", tableName)
 	if _, err := db.Exec(query); err != nil {
 		return nil, faults.Errorf("failed to execute %s: %w", query, err)

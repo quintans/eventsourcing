@@ -243,6 +243,8 @@ func (f *Feed[K, PK]) startBackfill(ctx context.Context, conn *sql.Conn, bf *bac
 	after := h.pos.eventID
 	if !after.IsZero() {
 		after = after.OffsetTime(-f.safetyMargin)
+	} else if !f.startTime.IsZero() {
+		after = eventid.TimeOnly(f.startTime)
 	}
 	*bf = backfill{binlog: binlog, cursor: after, until: until}
 	// Only the events being saved at this moment can also be in the binlog after the position. The margin is for the ones

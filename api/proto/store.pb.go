@@ -445,13 +445,17 @@ var file_api_proto_store_proto_rawDesc = []byte{
 	0x0a, 0x0d, 0x4d, 0x65, 0x74, 0x61, 0x64, 0x61, 0x74, 0x61, 0x45, 0x6e, 0x74, 0x72, 0x79, 0x12,
 	0x10, 0x0a, 0x03, 0x6b, 0x65, 0x79, 0x18, 0x01, 0x20, 0x01, 0x28, 0x09, 0x52, 0x03, 0x6b, 0x65,
 	0x79, 0x12, 0x14, 0x0a, 0x05, 0x76, 0x61, 0x6c, 0x75, 0x65, 0x18, 0x02, 0x20, 0x01, 0x28, 0x09,
-	0x52, 0x05, 0x76, 0x61, 0x6c, 0x75, 0x65, 0x3a, 0x02, 0x38, 0x01, 0x32, 0x46, 0x0a, 0x05, 0x53,
-	0x74, 0x6f, 0x72, 0x65, 0x12, 0x3d, 0x0a, 0x09, 0x47, 0x65, 0x74, 0x45, 0x76, 0x65, 0x6e, 0x74,
-	0x73, 0x12, 0x17, 0x2e, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x2e, 0x47, 0x65, 0x74, 0x45, 0x76, 0x65,
-	0x6e, 0x74, 0x73, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x15, 0x2e, 0x70, 0x72, 0x6f,
-	0x74, 0x6f, 0x2e, 0x47, 0x65, 0x74, 0x45, 0x76, 0x65, 0x6e, 0x74, 0x73, 0x52, 0x65, 0x70, 0x6c,
-	0x79, 0x22, 0x00, 0x42, 0x0c, 0x5a, 0x0a, 0x2f, 0x61, 0x70, 0x69, 0x2f, 0x70, 0x72, 0x6f, 0x74,
-	0x6f, 0x62, 0x06, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x33,
+	0x52, 0x05, 0x76, 0x61, 0x6c, 0x75, 0x65, 0x3a, 0x02, 0x38, 0x01, 0x32, 0x8a, 0x01, 0x0a, 0x05,
+	0x53, 0x74, 0x6f, 0x72, 0x65, 0x12, 0x3d, 0x0a, 0x09, 0x47, 0x65, 0x74, 0x45, 0x76, 0x65, 0x6e,
+	0x74, 0x73, 0x12, 0x17, 0x2e, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x2e, 0x47, 0x65, 0x74, 0x45, 0x76,
+	0x65, 0x6e, 0x74, 0x73, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x15, 0x2e, 0x70, 0x72,
+	0x6f, 0x74, 0x6f, 0x2e, 0x47, 0x65, 0x74, 0x45, 0x76, 0x65, 0x6e, 0x74, 0x73, 0x52, 0x65, 0x70,
+	0x6c, 0x79, 0x22, 0x00, 0x12, 0x42, 0x0a, 0x0c, 0x53, 0x74, 0x72, 0x65, 0x61, 0x6d, 0x45, 0x76,
+	0x65, 0x6e, 0x74, 0x73, 0x12, 0x17, 0x2e, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x2e, 0x47, 0x65, 0x74,
+	0x45, 0x76, 0x65, 0x6e, 0x74, 0x73, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x15, 0x2e,
+	0x70, 0x72, 0x6f, 0x74, 0x6f, 0x2e, 0x47, 0x65, 0x74, 0x45, 0x76, 0x65, 0x6e, 0x74, 0x73, 0x52,
+	0x65, 0x70, 0x6c, 0x79, 0x22, 0x00, 0x30, 0x01, 0x42, 0x0c, 0x5a, 0x0a, 0x2f, 0x61, 0x70, 0x69,
+	0x2f, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x62, 0x06, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x33,
 }
 
 var (
@@ -485,9 +489,11 @@ var file_api_proto_store_proto_depIdxs = []int32{
 	7, // 4: proto.Event.created_at:type_name -> google.protobuf.Timestamp
 	6, // 5: proto.Event.metadata:type_name -> proto.Event.MetadataEntry
 	0, // 6: proto.Store.GetEvents:input_type -> proto.GetEventsRequest
-	3, // 7: proto.Store.GetEvents:output_type -> proto.GetEventsReply
-	7, // [7:8] is the sub-list for method output_type
-	6, // [6:7] is the sub-list for method input_type
+	0, // 7: proto.Store.StreamEvents:input_type -> proto.GetEventsRequest
+	3, // 8: proto.Store.GetEvents:output_type -> proto.GetEventsReply
+	3, // 9: proto.Store.StreamEvents:output_type -> proto.GetEventsReply
+	8, // [8:10] is the sub-list for method output_type
+	6, // [6:8] is the sub-list for method input_type
 	6, // [6:6] is the sub-list for extension type_name
 	6, // [6:6] is the sub-list for extension extendee
 	0, // [0:6] is the sub-list for field type_name
@@ -593,6 +599,8 @@ const _ = grpc.SupportPackageIsVersion6
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://godoc.org/google.golang.org/grpc#ClientConn.NewStream.
 type StoreClient interface {
 	GetEvents(ctx context.Context, in *GetEventsRequest, opts ...grpc.CallOption) (*GetEventsReply, error)
+	// StreamEvents returns the same events as GetEvents, in several messages.
+	StreamEvents(ctx context.Context, in *GetEventsRequest, opts ...grpc.CallOption) (Store_StreamEventsClient, error)
 }
 
 type storeClient struct {
@@ -612,9 +620,43 @@ func (c *storeClient) GetEvents(ctx context.Context, in *GetEventsRequest, opts 
 	return out, nil
 }
 
+func (c *storeClient) StreamEvents(ctx context.Context, in *GetEventsRequest, opts ...grpc.CallOption) (Store_StreamEventsClient, error) {
+	stream, err := c.cc.NewStream(ctx, &_Store_serviceDesc.Streams[0], "/proto.Store/StreamEvents", opts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &storeStreamEventsClient{stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+type Store_StreamEventsClient interface {
+	Recv() (*GetEventsReply, error)
+	grpc.ClientStream
+}
+
+type storeStreamEventsClient struct {
+	grpc.ClientStream
+}
+
+func (x *storeStreamEventsClient) Recv() (*GetEventsReply, error) {
+	m := new(GetEventsReply)
+	if err := x.ClientStream.RecvMsg(m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
 // StoreServer is the server API for Store service.
 type StoreServer interface {
 	GetEvents(context.Context, *GetEventsRequest) (*GetEventsReply, error)
+	// StreamEvents returns the same events as GetEvents, in several messages.
+	StreamEvents(*GetEventsRequest, Store_StreamEventsServer) error
 }
 
 // UnimplementedStoreServer can be embedded to have forward compatible implementations.
@@ -623,6 +665,9 @@ type UnimplementedStoreServer struct {
 
 func (*UnimplementedStoreServer) GetEvents(context.Context, *GetEventsRequest) (*GetEventsReply, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetEvents not implemented")
+}
+func (*UnimplementedStoreServer) StreamEvents(*GetEventsRequest, Store_StreamEventsServer) error {
+	return status.Errorf(codes.Unimplemented, "method StreamEvents not implemented")
 }
 
 func RegisterStoreServer(s *grpc.Server, srv StoreServer) {
@@ -647,6 +692,27 @@ func _Store_GetEvents_Handler(srv interface{}, ctx context.Context, dec func(int
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Store_StreamEvents_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(GetEventsRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(StoreServer).StreamEvents(m, &storeStreamEventsServer{stream})
+}
+
+type Store_StreamEventsServer interface {
+	Send(*GetEventsReply) error
+	grpc.ServerStream
+}
+
+type storeStreamEventsServer struct {
+	grpc.ServerStream
+}
+
+func (x *storeStreamEventsServer) Send(m *GetEventsReply) error {
+	return x.ServerStream.SendMsg(m)
+}
+
 var _Store_serviceDesc = grpc.ServiceDesc{
 	ServiceName: "proto.Store",
 	HandlerType: (*StoreServer)(nil),
@@ -656,6 +722,12 @@ var _Store_serviceDesc = grpc.ServiceDesc{
 			Handler:    _Store_GetEvents_Handler,
 		},
 	},
-	Streams:  []grpc.StreamDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "StreamEvents",
+			Handler:       _Store_StreamEvents_Handler,
+			ServerStreams: true,
+		},
+	},
 	Metadata: "api/proto/store.proto",
 }

@@ -28,6 +28,8 @@ var errCrash = errors.New("crash")
 type unreliable struct {
 	*memory.EsRepository[ids.AggID]
 	crash func() (before, after bool)
+	// the store in memory has no transactions, nor handlers for them
+	handler store.InTxHandler[ids.AggID]
 }
 
 func (r *unreliable) SaveEvent(ctx context.Context, rec *eventsourcing.EventRecord[ids.AggID]) (eventid.EventID, uint32, error) {
@@ -39,25 +41,63 @@ func (r *unreliable) SaveEvent(ctx context.Context, rec *eventsourcing.EventReco
 		return eventid.Zero, 0, errCrash
 	}
 	id, version, err := r.EsRepository.SaveEvent(ctx, rec)
+	if err == nil {
+		for _, d := range rec.Details {
+			err := r.handler(store.NewInTxHandlerContext(ctx, &eventsourcing.Event[ids.AggID]{
+				ID: d.ID, AggregateID: rec.AggregateID, AggregateKind: rec.AggregateKind, Kind: d.Kind, CreatedAt: rec.CreatedAt,
+				Discriminator: eventsourcing.DiscriminatorFromCtx(ctx), Metadata: rec.Metadata,
+			}))
+			if err != nil {
+				return eventid.Zero, 0, err
+			}
+		}
+	}
 	if err == nil && after {
 		return eventid.Zero, 0, errCrash
 	}
 	return id, version, err
 }
 
+const timeLimit = time.Hour
+
+type memoryDeadlines struct{ *sync.Map }
+
+func (m memoryDeadlines) Set(_ context.Context, d Deadline) error {
+	m.Store(d.TransferID, d)
+	return nil
+}
+
+func (m memoryDeadlines) Clear(_ context.Context, id ids.AggID) error {
+	m.Delete(id)
+	return nil
+}
+
+func (m memoryDeadlines) Overdue(_ context.Context, now time.Time) ([]Deadline, error) {
+	var overdue []Deadline
+	for _, v := range m.Range {
+		if d := v.(Deadline); !d.Due.After(now) {
+			overdue = append(overdue, d)
+		}
+	}
+	return overdue, nil
+}
+
 type fixture struct {
 	*Process
 	t    *testing.T
 	repo *unreliable
+	due  memoryDeadlines
 	done map[eventid.EventID]bool
 }
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	repo := &unreliable{EsRepository: memory.NewStore[ids.AggID](memory.WithDiscriminatorKeys("tenant"))}
+	due := memoryDeadlines{&sync.Map{}}
+	repo.handler = DeadlineHandler(due, timeLimit)
 	p, err := NewProcess(repo)
 	require.NoError(t, err)
-	return &fixture{Process: p, t: t, repo: repo, done: map[eventid.EventID]bool{}}
+	return &fixture{Process: p, t: t, repo: repo, due: due, done: map[eventid.EventID]bool{}}
 }
 
 func (f *fixture) open(ctx context.Context, money int64) ids.AggID {
@@ -193,6 +233,7 @@ func TestInvalidRequests(t *testing.T) {
 
 // The events are delivered in any order, repeated, and with crashes before and after saving.
 func TestNoMoneyIsLostOrCreated(t *testing.T) {
+	reasons := map[string]int{}
 	for seed := range int64(200) {
 		rnd := rand.New(rand.NewSource(seed))
 		f := newFixture(t)
@@ -214,6 +255,12 @@ func TestNoMoneyIsLostOrCreated(t *testing.T) {
 
 		f.repo.crash = func() (bool, bool) { return rnd.Intn(5) == 0, rnd.Intn(5) == 0 }
 		f.run(rnd.Intn, func(e *eventsourcing.Event[ids.AggID]) error {
+			// the time of all the transfers can be over at any moment
+			if rnd.Intn(10) == 0 {
+				if err := f.ExpireOverdue(ctx, f.due, time.Now().Add(2*timeLimit)); err != nil {
+					return errCrash
+				}
+			}
 			// an older event is delivered again
 			all := f.events()
 			if old := all[rnd.Intn(len(all))]; f.done[old.ID] {
@@ -235,10 +282,18 @@ func TestNoMoneyIsLostOrCreated(t *testing.T) {
 			default:
 				require.Fail(t, "the transfer did not end", "seed %d: %s", seed, tr.Status())
 			}
+			reasons[tr.Reason()]++
 		}
 		for _, id := range accounts {
 			require.Equal(t, want[id], f.balance(id), "seed %d", seed)
 		}
+		overdue, err := f.due.Overdue(ctx, time.Now().Add(2*timeLimit))
+		require.NoError(t, err)
+		require.Empty(t, overdue)
+	}
+	// all the endings were tested
+	for _, reason := range []string{"", reasonExpired, "insufficient balance", "the destination is closed"} {
+		require.NotZero(t, reasons[reason], reason)
 	}
 }
 
@@ -316,4 +371,106 @@ func TestWhatIsSavedCanBeTraced(t *testing.T) {
 		cause = next.ID.String()
 	}
 	require.Equal(t, []eventsourcing.Kind{"TransferRequested", "MoneyDebited", "CreditApproved", "MoneyCredited", "TransferCompleted"}, chain)
+}
+
+func (f *fixture) expire(after time.Duration) {
+	f.t.Helper()
+	require.NoError(f.t, f.ExpireOverdue(f.t.Context(), f.due, time.Now().Add(after)))
+}
+
+func (f *fixture) deliver(kind eventsourcing.Kind) {
+	f.t.Helper()
+	for _, e := range f.events() {
+		if e.Kind == kind {
+			require.NoError(f.t, f.Handle(f.t.Context(), message(e)))
+			return
+		}
+	}
+	f.t.Fatalf("there is no %s", kind)
+}
+
+func TestExpiredBeforeTheDebit(t *testing.T) {
+	f := newFixture(t)
+	from, to := f.open(t.Context(), 100), f.open(t.Context(), 0)
+	id := f.request(t.Context(), from, to, 30)
+
+	saved := len(f.events())
+	f.expire(timeLimit / 2)
+	require.Len(t, f.events(), saved, "there is still time")
+	f.expire(2 * timeLimit)
+	f.expire(2 * timeLimit)
+	require.Len(t, f.events(), saved+1)
+
+	// the debit that was requested comes later and is not done
+	f.inOrder()
+	f.requireTransfer(id, Failed, reasonExpired)
+	require.Equal(t, int64(100), f.balance(from))
+	require.Equal(t, int64(0), f.balance(to))
+}
+
+func TestExpiredBeforeTheCredit(t *testing.T) {
+	f := newFixture(t)
+	from, to := f.open(t.Context(), 100), f.open(t.Context(), 0)
+	id := f.request(t.Context(), from, to, 30)
+	f.deliver("TransferRequested")
+
+	// the account already did it, although the transfer does not know
+	saved := len(f.events())
+	f.expire(2 * timeLimit)
+	require.Len(t, f.events(), saved)
+
+	f.deliver("MoneyDebited")
+	f.requireTransfer(id, Crediting, "")
+	f.expire(2 * timeLimit)
+	f.inOrder()
+	f.requireTransfer(id, Failed, reasonExpired)
+	require.Equal(t, int64(100), f.balance(from))
+	require.Equal(t, int64(0), f.balance(to))
+}
+
+func TestExpiredAfterTheCredit(t *testing.T) {
+	f := newFixture(t)
+	from, to := f.open(t.Context(), 100), f.open(t.Context(), 0)
+	id := f.request(t.Context(), from, to, 30)
+	f.deliver("TransferRequested")
+	f.deliver("MoneyDebited")
+	f.deliver("CreditApproved")
+
+	f.expire(2 * timeLimit)
+	f.inOrder()
+	f.requireTransfer(id, Completed, "")
+	require.Equal(t, int64(70), f.balance(from))
+	require.Equal(t, int64(30), f.balance(to))
+}
+
+func TestWatchDeadlines(t *testing.T) {
+	f := newFixture(t)
+	from, to := f.open(t.Context(), 100), f.open(t.Context(), 0)
+	id := f.request(t.Context(), from, to, 30)
+	d, _ := f.due.Load(id)
+	overdue := d.(Deadline)
+	overdue.Due = time.Now().Add(-time.Second)
+	f.due.Store(id, overdue)
+	// one that always fails does not stop the others
+	f.due.Store(ids.Zero, Deadline{TransferID: ids.New(), Due: overdue.Due})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	failures := make(chan error, 100)
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		f.WatchDeadlines(ctx, f.due, time.Millisecond, func(err error) {
+			select {
+			case failures <- err:
+			default:
+			}
+		})
+	}()
+	for range 2 {
+		require.ErrorIs(t, <-failures, eventsourcing.ErrUnknownAggregateID)
+	}
+	cancel()
+	<-ended
+	f.inOrder()
+	f.requireTransfer(id, Failed, reasonExpired)
 }

@@ -136,6 +136,8 @@ func (f *Feed[K, PK]) backfill(ctx context.Context, snapshot, slotName string, p
 	after := pos.eventID
 	if !after.IsZero() {
 		after = after.OffsetTime(-f.safetyMargin)
+	} else if !f.startTime.IsZero() {
+		after = eventid.TimeOnly(f.startTime)
 	}
 	slog.InfoContext(ctx, "Replication slot not found. Forwarding the stored events before creating it",
 		"slot", slotName, "eventsTable", f.eventsTable, "after", after.String())

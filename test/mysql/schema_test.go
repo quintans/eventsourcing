@@ -1,0 +1,72 @@
+//go:build mysql
+
+package mysql
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/jmoiron/sqlx"
+	"github.com/stretchr/testify/require"
+
+	"github.com/quintans/eventsourcing"
+	"github.com/quintans/eventsourcing/store/mysql"
+	"github.com/quintans/eventsourcing/test"
+	"github.com/quintans/eventsourcing/util/ids"
+)
+
+// The application does not need permission to change the schema, if it was created before by another user.
+func TestSchemaCreatedByAnotherUser(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	events, snapshots, outbox, kv := test.RandStr("events"), test.RandStr("snapshots"), test.RandStr("outbox"), test.RandStr("kv")
+	open := func(db *sqlx.DB, options ...mysql.Option[ids.AggID, *ids.AggID]) (*mysql.EsRepository[ids.AggID, *ids.AggID], error) {
+		repo, err := mysql.NewStore(db.DB, append(options,
+			mysql.WithEventsTable[ids.AggID](events),
+			mysql.WithSnapshotsTable[ids.AggID](snapshots),
+			mysql.WithDiscriminatorKeys[ids.AggID](tenantKey),
+			mysql.WithTxHandler(mysql.OutboxInsertHandler[ids.AggID](outbox)),
+		)...)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := mysql.NewOutboxStore(db.DB, outbox, repo); err != nil {
+			return nil, err
+		}
+		_, err = mysql.NewKVStore(db.DB, kv)
+		return repo, err
+	}
+
+	admin := connect(t, dbConfig)
+	user := strings.ToLower(test.RandStr("app"))
+	admin.MustExec(fmt.Sprintf("CREATE USER %s IDENTIFIED BY 'secret'", user))
+	admin.MustExec(fmt.Sprintf("GRANT SELECT, INSERT, UPDATE, DELETE ON %s.* TO %s", dbConfig.Database, user))
+	cfg := dbConfig
+	cfg.Username, cfg.Password = user, "secret"
+	app := connect(t, cfg)
+	defer app.Close()
+
+	_, err := open(app)
+	require.ErrorContains(t, err, "denied")
+
+	// it is left for someone else to create
+	_, err = mysql.NewStore(app.DB, mysql.WithEventsTable[ids.AggID](events), mysql.WithSkipSchemaCreation[ids.AggID](true))
+	require.NoError(t, err)
+
+	_, err = open(admin)
+	require.NoError(t, err)
+
+	for _, skip := range []bool{false, true} {
+		repo, err := open(app, mysql.WithSkipSchemaCreation[ids.AggID](skip))
+		require.NoError(t, err)
+		es, err := eventsourcing.NewEventStore[*test.Account](repo, test.NewJSONCodec(), eventsourcing.EsSnapshotThreshold(1))
+		require.NoError(t, err)
+		acc, err := test.NewAccount("Paulo", 100)
+		require.NoError(t, err)
+		require.NoError(t, es.Create(ctx, acc))
+		_, err = es.Retrieve(ctx, acc.GetID())
+		require.NoError(t, err)
+	}
+}

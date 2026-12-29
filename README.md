@@ -43,7 +43,7 @@ go get github.com/quintans/eventsourcing
 * **Reactive Streaming**: Real-time database change propagation to message buses
 * **Outbox Pattern**: Reliable event publishing with polling mechanism
 * **Transaction Hooks**: Custom logic execution during event persistence
-* **Projections**: Read model generation and management
+* **Projections**: Read model generation and management, with an [example](./examples/rebuild/README.md) of a rebuild without downtime
 * **Event Replay**: Historical event processing from any point in time
 * **Message Bus Partitioning**: Load distribution for non-key-partitioned systems
 * **Event Migration & Upcasting**: Schema evolution support
@@ -142,6 +142,8 @@ _ = es.Update(ctx, acc.GetID(), func(a *test.Account) (*test.Account, error) {
 acc2, _ := es.Retrieve(ctx, acc.GetID())
 _ = acc2.Balance() // 95
 ```
+
+The constructors create the tables, or collections, and add what is missing after an upgrade. If the user of the application has no permission to change the schema, call them first, for instance in a deployment job, with a user that has it. When there is nothing to change, the PostgreSQL and MySQL constructors only read the schema. The option `WithSkipSchemaCreation` leaves it as it is, for the event store of any database.
 
 ### Event Forwarder
 
@@ -330,8 +332,9 @@ func (p *Process) Handle(ctx context.Context, msg projection.Message[ids.AggID])
 - Change only one aggregate for each event, with an [idempotency key](#idempotent-changes), so that every step can be repeated after a crash.
 - Keep the state of the process in an aggregate of its own, whose events are the decisions.
 - When a step is refused, save the refusal as an event and undo the previous steps with new changes.
+- If an answer can take too long, save a deadline with a [transaction handler](#consistent-projections), and have a periodic job refuse the step with the same idempotency key.
 
-The full example, with a refund, is in [examples/transfer](./examples/transfer/README.md).
+The full example, with a refund and deadlines, is in [examples/transfer](./examples/transfer/README.md).
 
 ### Outbox and Polling
 
@@ -466,6 +469,8 @@ A consistent projection is written in the transaction that saves the events, the
 
 This is the easiest to implement and the projection is immediately available, but it has an impact on the performance of the writes.
 
+Two transactions that update the same rows of a projection in a different order can block each other. The database ends one of them with a deadlock error, and the PostgreSQL and MySQL stores execute it again, up to 10 times. The handler is then called again with the same event, so it should only change the database, with the transaction in its context. If the transaction was started by the application, with `TxRunner`, it gets the error and has to repeat it.
+
 #### Migrating a consistent projection
 
 `MigrateConsistentProjection` rebuilds a consistent projection into a new table. It is only available for PostgreSQL.
@@ -517,6 +522,8 @@ defer remote.Close()
 projector := projection.Project(logger, nil, remote, sub, proj, kvStore, 1)
 ```
 
+The events are streamed in messages of about 1 MB. `projection.WithGrpcTimeout` (default: 10 seconds) is how long the client waits for each message, including the query for the first one. Clients and servers of older releases, which use a single response, are still supported.
+
 The connection is not encrypted unless transport credentials are given with `projection.WithGrpcDialOptions` and to the server.
 
 To regenerate the gRPC code:
@@ -566,6 +573,10 @@ The MySQL feed reads from the binlog, and the server removes its old files. If t
 
 The position is the name of a binlog file and an offset. If the database moves to another server, or its binlog is reset, a file with the same name can exist with other content, and the feed does not notice it. In that case, delete the resume tokens of the feed, and it forwards all the stored events again.
 
+The MongoDB feed reads from a change stream, which only has the events that are still in the oplog of the server. If the feed has no position, or if the server no longer has it, because the feed was stopped for too long, the feed first forwards the stored events that are missing, and then opens the change stream. It starts two minutes before the last forwarded event (`mongodb.WithFeedSafetyMargin`), so recent events can be forwarded again. The margin must be longer than a transaction takes.
+
+A new feed forwards all the stored events. To leave out the old ones, for instance because the message bus already has them, set the time of the first event with `WithFeedStartTime`, which the three feeds have. It is only used while the feed has not forwarded any event.
+
 #### Rebuilding a projection
 
 If a projection needs to be rebuilt, due to a breaking change, the best strategy is to create a **new** projection, replay all events, and switch to it when the catchup is done. This way there is never downtime for a projection.
@@ -580,6 +591,8 @@ Boot Partitioned Projection
 - Switch to the event bus and start consuming from the last event position (Live).
 
 The projector periodically saves a resume token for each catchup split in the supplied key-value store. After an interruption, replay starts at the earliest saved position across all splits. A split without a token requires replay from the beginning. Once all splits are marked done, a restart resumes live consumption directly, however long ago the catchup was, as long as the message bus still has all the messages after the last position of the projection. If it does not, the projection catches up again.
+
+The projector does not know when the readers can use the new projection. The example in [examples/rebuild](./examples/rebuild/README.md) runs both, checks that the new one has everything that the old one has, and switches the readers in a single step.
 
 #### Idempotency
 
@@ -865,12 +878,13 @@ Breaking changes in the latest revision:
 - **A projection that fails to start keeps trying**, instead of stopping, when the event store, the message bus or the key-value store fail.
 - **A running projection catches up again if the message bus removes messages before they are consumed**, instead of silently skipping them. It starts 1 minute before its last saved progress. A projection has none until a few minutes after the upgrade, and until then it starts where its last catchup ended. While instances of an older release are still running, they can hide it by consuming the messages that are left.
 - **A Kafka consumer that is running keeps trying after an error of the consumer group**, instead of stopping until the service is restarted.
-- **The last minute of a replay is read with a single query.** With many events per second, reduce `CatchUpOptions.StartOffset` to use less memory. Through gRPC, it has to fit in one response: `NewGrpcRepository` no longer limits its size to 4 MB, but its timeout may have to be raised.
+- **The last minute of a replay is read with a single query.** With many events per second, reduce `CatchUpOptions.StartOffset` to use less memory. Through gRPC, the events come in several messages and the timeout is for each one. If the server is of an older release, they come in one, and the timeout may have to be raised.
 - `jsoncodec` no longer changes the global jsoniter configuration.
 - **The PostgreSQL feed forwards the stored events when its replication slot is missing**, including all the existing events on its first run. It needs PostgreSQL 12 or later and select permission on the events table. Its resume tokens now include an event ID. Tokens saved by older releases are accepted, but if the slot is missing all the events are forwarded again. An older release cannot read the new tokens.
 - **The MySQL feed forwards the stored events when the server does not have its position in the binlog**, including all the existing events on its first run, instead of skipping the ones that are no longer in the binlog, or failing. Its user needs select permission on the events table and `REPLICATION CLIENT`. Its resume tokens now include an event ID. Tokens saved by older releases are accepted, but if their position is lost all the events are forwarded again. An older release cannot read the new tokens.
 - **The MySQL feed delivers the same `CreatedAt` that the event store returns.** It was wrong for the events read from the binlog, unless the feed and the database server had the same time zone. The messages already published are not corrected.
 - **The MySQL feed only reads its own events table.** It also forwarded the events of the tables with a longer name, such as `events_old`, and of the ones with the same name in other databases of the server. `DBConfig.Database` is now mandatory.
+- **The MongoDB feed forwards the stored events when the server does not have its position in the oplog**, including all the existing events on its first run, instead of failing, or skipping the ones that are no longer in the oplog. Its user needs read permission on the events collection. Its resume tokens now include an event ID. Tokens saved by older releases are accepted, but if their position is gone all the events are forwarded again. An older release cannot read the new tokens.
 
 ### Adding the idempotency key to a large events table
 

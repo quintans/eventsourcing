@@ -8,6 +8,8 @@ option go_package="/api/proto";
 
 service Store {
   rpc GetEvents (GetEventsRequest) returns (GetEventsReply) {}
+  // StreamEvents returns the same events as GetEvents, in several messages.
+  rpc StreamEvents (GetEventsRequest) returns (stream GetEventsReply) {}
 }
 
 message GetEventsRequest {

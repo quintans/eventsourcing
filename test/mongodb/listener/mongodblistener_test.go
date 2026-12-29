@@ -106,6 +106,10 @@ func TestMongoListenere(t *testing.T) {
 			es, err := eventsourcing.NewEventStore[*test.Account](repository, test.NewJSONCodec(), eventsourcing.EsSnapshotThreshold(3))
 			require.NoError(t, err)
 
+			// Gives time for the change streams to be open. An event that is being saved when a new feed starts
+			// is forwarded again if the feed restarts before there is a newer one.
+			time.Sleep(time.Second)
+
 			acc, err := test.NewAccount("Paulo", 100)
 			require.NoError(t, err)
 			id := acc.GetID()

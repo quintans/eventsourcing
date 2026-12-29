@@ -22,11 +22,19 @@ import (
 const (
 	driverName        = "postgres"
 	pgUniqueViolation = "23505"
+	pgSerialization   = "40001"
+	pgDeadlock        = "40P01"
 )
 
 func isDup(err error) bool {
 	var pgerr *pq.Error
 	return errors.As(err, &pgerr) && pgerr.Code == pgUniqueViolation
+}
+
+// isRetriable reports whether the transaction failed because of another one.
+func isRetriable(err error) bool {
+	var pgerr *pq.Error
+	return errors.As(err, &pgerr) && (pgerr.Code == pgDeadlock || pgerr.Code == pgSerialization)
 }
 
 // Event is the event data stored in the database
@@ -36,11 +44,16 @@ type Snapshot = sqlstore.Snapshot
 
 type config[K eventsourcing.ID] struct {
 	sqlstore.Config[K]
-	publish bool
+	skipSchemaCreation bool
+	publish            bool
 }
 
 type Option[K eventsourcing.ID, PK eventsourcing.IDPt[K]] func(*config[K])
 
+// WithTxHandler adds a handler that is called with every saved event, inside the transaction that saves it.
+//
+// If there is a deadlock, the transaction is executed again and the handler is called again with the same event.
+// So, besides changing the database with the transaction, it should have no other effects.
 func WithTxHandler[K eventsourcing.ID, PK eventsourcing.IDPt[K]](txHandler store.InTxHandler[K]) Option[K, PK] {
 	return func(c *config[K]) {
 		c.TxHandlers = append(c.TxHandlers, txHandler)
@@ -66,6 +79,17 @@ func WithDiscriminator[K eventsourcing.ID, PK eventsourcing.IDPt[K]](disc events
 func WithDiscriminatorHook[K eventsourcing.ID, PK eventsourcing.IDPt[K]](fn store.DiscriminatorHook[K]) Option[K, PK] {
 	return func(c *config[K]) {
 		c.DiscriminatorHook = fn
+	}
+}
+
+// WithSkipSchemaCreation leaves the tables as they are. They have to be created, and changed when upgrading, by a store
+// without this option, or by hand.
+//
+// Without it, nothing is executed if the tables already have everything, so the user of the database
+// only needs permission to change the schema when there is something to change.
+func WithSkipSchemaCreation[K eventsourcing.ID, PK eventsourcing.IDPt[K]](skip bool) Option[K, PK] {
+	return func(c *config[K]) {
+		c.skipSchemaCreation = skip
 	}
 }
 
@@ -140,10 +164,13 @@ func NewStore[K eventsourcing.ID, PK eventsourcing.IDPt[K]](db *sql.DB, options 
 
 	dbx := sqlx.NewDb(db, driverName)
 	r := &EsRepository[K, PK]{
-		Repository: sqlstore.New[K, PK](dbx, sqlstore.Dialect{IsDuplicate: isDup}, cfg.Config),
+		Repository: sqlstore.New[K, PK](dbx, sqlstore.Dialect{IsDuplicate: isDup, IsRetriable: isRetriable}, cfg.Config),
 		publish:    cfg.publish,
 	}
 
+	if cfg.skipSchemaCreation {
+		return r, nil
+	}
 	err := r.createSchema(dbx)
 	if err != nil {
 		return nil, err
@@ -266,9 +293,16 @@ func (r *EsRepository[K, PK]) createSchema(dbx *sqlx.DB) error {
 
 		// check to see if there are new discriminator columns
 		for _, k := range r.DiscriminatorKeys() {
-			sqls = append(sqls,
-				fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s%s VARCHAR (255) NULL`, r.SnapshotsTable(), store.DiscriminatorColumnPrefix, k),
-			)
+			count = 0
+			err := dbx.Get(&count, "SELECT count(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name=$1 AND column_name=$2", r.SnapshotsTable(), store.DiscriminatorColumnPrefix+k)
+			if err != nil {
+				return faults.Wrap(err)
+			}
+			if count == 0 {
+				sqls = append(sqls,
+					fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s%s VARCHAR (255) NULL`, r.SnapshotsTable(), store.DiscriminatorColumnPrefix, k),
+				)
+			}
 		}
 	}
 

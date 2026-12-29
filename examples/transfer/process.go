@@ -6,12 +6,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/avast/retry-go/v3"
 
 	"github.com/quintans/eventsourcing"
 	"github.com/quintans/eventsourcing/encoding/jsoncodec"
+	"github.com/quintans/eventsourcing/eventid"
 	"github.com/quintans/eventsourcing/projection"
 	"github.com/quintans/eventsourcing/sink"
 	"github.com/quintans/eventsourcing/util/ids"
@@ -20,6 +22,13 @@ import (
 type (
 	Accounts  = eventsourcing.EventStore[*Account, ids.AggID, *ids.AggID]
 	Transfers = eventsourcing.EventStore[*Transfer, ids.AggID, *ids.AggID]
+)
+
+// The steps of a transfer, each with a single answer.
+const (
+	stepDebit  = "debit"
+	stepCredit = "credit"
+	stepRefund = "refund"
 )
 
 var _ projection.Projection[ids.AggID] = (*Process)(nil)
@@ -103,31 +112,38 @@ func (p *Process) Handle(ctx context.Context, msg projection.Message[ids.AggID])
 
 	// what is saved belongs to the same tenant and request, and points to the event that caused it
 	ctx = eventsourcing.SetCtxDiscriminator(ctx, m.Discriminator)
-	ctx = eventsourcing.SetCtxMetadata(ctx, m.Metadata)
-	ctx = eventsourcing.MergeCtxMetadata(ctx, eventsourcing.Metadata{"causation_id": m.ID.String()})
+	ctx = eventsourcing.SetCtxMetadata(ctx, causedBy(m.Metadata, m.ID))
 
 	switch e := event.(type) {
 	// the transfer decided what to do next: ask an account to do it
 	case *TransferRequested:
-		return p.askAccount(ctx, e.From, m.AggregateID, "debit", func(a *Account) error { return a.Debit(m.AggregateID, e.Money) })
+		return p.askAccount(ctx, e.From, m.AggregateID, stepDebit, func(a *Account) error { return a.Debit(m.AggregateID, e.Money) })
 	case *CreditApproved:
-		return p.askAccount(ctx, e.To, m.AggregateID, "credit", func(a *Account) error { return a.Credit(m.AggregateID, e.Money) })
+		return p.askAccount(ctx, e.To, m.AggregateID, stepCredit, func(a *Account) error { return a.Credit(m.AggregateID, e.Money) })
 	case *RefundApproved:
-		return p.askAccount(ctx, e.From, m.AggregateID, "refund", func(a *Account) error { return a.Refund(m.AggregateID, e.Money) })
+		return p.askAccount(ctx, e.From, m.AggregateID, stepRefund, func(a *Account) error { return a.Refund(m.AggregateID, e.Money) })
 
 	// an account answered: the transfer decides what to do next
 	case *MoneyDebited:
-		return p.answer(ctx, e.TransferID, "debit", (*Transfer).debited)
+		return p.answer(ctx, e.TransferID, stepDebit, (*Transfer).debited)
 	case *DebitRefused:
-		return p.answer(ctx, e.TransferID, "debit", func(t *Transfer) error { return t.debitRefused(e.Reason) })
+		return p.answer(ctx, e.TransferID, stepDebit, func(t *Transfer) error { return t.debitRefused(e.Reason) })
 	case *MoneyCredited:
-		return p.answer(ctx, e.TransferID, "credit", (*Transfer).credited)
+		return p.answer(ctx, e.TransferID, stepCredit, (*Transfer).credited)
 	case *CreditRefused:
-		return p.answer(ctx, e.TransferID, "credit", func(t *Transfer) error { return t.creditRefused(e.Reason) })
+		return p.answer(ctx, e.TransferID, stepCredit, func(t *Transfer) error { return t.creditRefused(e.Reason) })
 	case *MoneyRefunded:
-		return p.answer(ctx, e.TransferID, "refund", (*Transfer).refunded)
+		return p.answer(ctx, e.TransferID, stepRefund, (*Transfer).refunded)
 	}
 	return nil
+}
+
+// causedBy returns the metadata for what is saved because of an event.
+func causedBy(metadata eventsourcing.Metadata, eventID eventid.EventID) eventsourcing.Metadata {
+	m := eventsourcing.Metadata{}
+	maps.Copy(m, metadata)
+	m["causation_id"] = eventID.String()
+	return m
 }
 
 // concerns reports whether the message has an event of an account or of a transfer. The message bus can have the events
