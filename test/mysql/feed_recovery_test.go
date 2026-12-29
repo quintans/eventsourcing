@@ -273,6 +273,9 @@ func TestFeedForwardsTheEventsSavedDuringTheForwardOfTheStoredOnes(t *testing.T)
 func TestFeedWaitsForTheEventsBeingSaved(t *testing.T) {
 	f := newRecoveryFixture(t)
 	f.create(t, t.Context())
+	// the IDs of events saved separately in the same millisecond have no order
+	nextMillisecond := func() { time.Sleep(5 * time.Millisecond) }
+	nextMillisecond()
 
 	// longer than the feed waits for a lock at a time, and than its backoff
 	const hold = 7 * time.Second
@@ -288,6 +291,7 @@ func TestFeedWaitsForTheEventsBeingSaved(t *testing.T) {
 		})
 	}()
 	<-inserted
+	nextMillisecond()
 	// not blocked, and newer than the one being saved
 	last := f.create(t, t.Context())
 
