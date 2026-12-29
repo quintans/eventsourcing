@@ -143,6 +143,8 @@ acc2, _ := es.Retrieve(ctx, acc.GetID())
 _ = acc2.Balance() // 95
 ```
 
+The constructors create the tables, or collections, and add what is missing after an upgrade. If the user of the application has no permission to change the schema, call them first, for instance in a deployment job, with a user that has it. When there is nothing to change, the PostgreSQL and MySQL constructors only read the schema. The option `WithSkipSchemaCreation` leaves it as it is, for the event store of any database.
+
 ### Event Forwarder
 
 The forwarder listens to the inserts in the event store and publishes them to the message bus.

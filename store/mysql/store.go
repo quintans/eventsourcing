@@ -50,6 +50,7 @@ type Snapshot = sqlstore.Snapshot
 
 type config[K eventsourcing.ID] struct {
 	sqlstore.Config[K]
+	skipSchemaCreation bool
 }
 
 type Option[K eventsourcing.ID, PK eventsourcing.IDPt[K]] func(*config[K])
@@ -83,6 +84,17 @@ func WithDiscriminator[K eventsourcing.ID, PK eventsourcing.IDPt[K]](disc events
 func WithDiscriminatorHook[K eventsourcing.ID, PK eventsourcing.IDPt[K]](fn store.DiscriminatorHook[K]) Option[K, PK] {
 	return func(c *config[K]) {
 		c.DiscriminatorHook = fn
+	}
+}
+
+// WithSkipSchemaCreation leaves the tables as they are. They have to be created, and changed when upgrading, by a store
+// without this option, or by hand.
+//
+// Without it, nothing is executed if the tables already have everything, so the user of the database
+// only needs permission to change the schema when there is something to change.
+func WithSkipSchemaCreation[K eventsourcing.ID, PK eventsourcing.IDPt[K]](skip bool) Option[K, PK] {
+	return func(c *config[K]) {
+		c.skipSchemaCreation = skip
 	}
 }
 
@@ -150,6 +162,9 @@ func NewStore[K eventsourcing.ID, PK eventsourcing.IDPt[K]](db *sql.DB, options 
 		Repository: sqlstore.New[K, PK](dbx, sqlstore.Dialect{IsDuplicate: isDup, IsRetriable: isDeadlock, ImplicitRollback: true}, cfg.Config),
 	}
 
+	if cfg.skipSchemaCreation {
+		return r, nil
+	}
 	err := r.createSchema(dbx)
 	if err != nil {
 		return nil, err

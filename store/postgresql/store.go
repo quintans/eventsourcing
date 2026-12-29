@@ -44,7 +44,8 @@ type Snapshot = sqlstore.Snapshot
 
 type config[K eventsourcing.ID] struct {
 	sqlstore.Config[K]
-	publish bool
+	skipSchemaCreation bool
+	publish            bool
 }
 
 type Option[K eventsourcing.ID, PK eventsourcing.IDPt[K]] func(*config[K])
@@ -78,6 +79,17 @@ func WithDiscriminator[K eventsourcing.ID, PK eventsourcing.IDPt[K]](disc events
 func WithDiscriminatorHook[K eventsourcing.ID, PK eventsourcing.IDPt[K]](fn store.DiscriminatorHook[K]) Option[K, PK] {
 	return func(c *config[K]) {
 		c.DiscriminatorHook = fn
+	}
+}
+
+// WithSkipSchemaCreation leaves the tables as they are. They have to be created, and changed when upgrading, by a store
+// without this option, or by hand.
+//
+// Without it, nothing is executed if the tables already have everything, so the user of the database
+// only needs permission to change the schema when there is something to change.
+func WithSkipSchemaCreation[K eventsourcing.ID, PK eventsourcing.IDPt[K]](skip bool) Option[K, PK] {
+	return func(c *config[K]) {
+		c.skipSchemaCreation = skip
 	}
 }
 
@@ -156,6 +168,9 @@ func NewStore[K eventsourcing.ID, PK eventsourcing.IDPt[K]](db *sql.DB, options 
 		publish:    cfg.publish,
 	}
 
+	if cfg.skipSchemaCreation {
+		return r, nil
+	}
 	err := r.createSchema(dbx)
 	if err != nil {
 		return nil, err
@@ -278,9 +293,16 @@ func (r *EsRepository[K, PK]) createSchema(dbx *sqlx.DB) error {
 
 		// check to see if there are new discriminator columns
 		for _, k := range r.DiscriminatorKeys() {
-			sqls = append(sqls,
-				fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s%s VARCHAR (255) NULL`, r.SnapshotsTable(), store.DiscriminatorColumnPrefix, k),
-			)
+			count = 0
+			err := dbx.Get(&count, "SELECT count(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name=$1 AND column_name=$2", r.SnapshotsTable(), store.DiscriminatorColumnPrefix+k)
+			if err != nil {
+				return faults.Wrap(err)
+			}
+			if count == 0 {
+				sqls = append(sqls,
+					fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s%s VARCHAR (255) NULL`, r.SnapshotsTable(), store.DiscriminatorColumnPrefix, k),
+				)
+			}
 		}
 	}
 
