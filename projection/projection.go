@@ -21,8 +21,10 @@ import (
 )
 
 const (
-	defaultUntilOffset          = time.Minute
-	defaultCatchupWindow        = 3 * 24 * time.Hour // 3 days
+	defaultUntilOffset   = time.Minute
+	defaultCatchupWindow = 3 * 24 * time.Hour // 3 days
+	// recoveryDelay is the wait before recovering from lost messages, so that it does not run in a loop
+	recoveryDelay               = time.Second
 	resumeBuffer                = 1_000
 	defaultUpdateResumeInterval = time.Second
 )
@@ -74,19 +76,52 @@ func Project[K eventsourcing.ID](
 			if projection.CatchUpOptions().CatchUpWindow < 0 {
 				return faults.New("catchup window must be positive")
 			}
-			err := retryForever(
-				ctx,
-				func() error {
-					return resume(ctx, logger, lockerFactory, esRepo, topic, catchupSplits, subscriber, projection, resumeStore)
-				},
-				func(err error, wait time.Duration) {
-					logger.Error("Failed to start the projection. Trying again", "wait", wait, log.Err(err))
-				},
-			)
-			if ctx.Err() != nil {
-				return nil
+			run := func(recovering bool) error {
+				// stops whatever is left of this run before the next one
+				ctx, cancel := context.WithCancel(ctx)
+				defer cancel()
+
+				// a consumer calls it once, but it can be started more than once until it works
+				lost := make(chan error, 1)
+				onLost := func(err error) {
+					select {
+					case lost <- err:
+					default:
+					}
+				}
+				err := retryForever(
+					ctx,
+					func() error {
+						return resume(ctx, logger, lockerFactory, esRepo, topic, catchupSplits, subscriber, projection, resumeStore, recovering, onLost)
+					},
+					func(err error, wait time.Duration) {
+						logger.Error("Failed to start the projection. Trying again", "wait", wait, log.Err(err))
+					},
+				)
+				if err != nil {
+					return err
+				}
+				select {
+				case err := <-lost:
+					return err
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
-			return faults.Wrap(err)
+
+			for recovering := false; ; recovering = true {
+				err := run(recovering)
+				if ctx.Err() != nil {
+					return nil
+				}
+				logger.Warn("The message bus removed messages before the projection consumed them. "+
+					"Checking if they have to come from the event store", log.Err(err))
+				select {
+				case <-time.After(recoveryDelay):
+				case <-ctx.Done():
+					return nil
+				}
+			}
 		},
 	)
 }
@@ -123,6 +158,8 @@ func asyncSaveResumes(ctx context.Context, logger *slog.Logger, resumeStore stor
 // resume first applies all events needed to catchup up to the subscription and then start consuming from the stream.
 //
 // If we have multiple replicas for one subscription, we will have only one catch up running.
+//
+// It is also used for recovering from messages lost by the consumer, which calls onLost when that happens.
 func resume[K eventsourcing.ID](
 	ctx context.Context,
 	logger *slog.Logger,
@@ -133,6 +170,8 @@ func resume[K eventsourcing.ID](
 	subscriber Consumer[K],
 	projection Projection[K],
 	resumeStore store.KVStore,
+	recovering bool,
+	onLost func(error),
 ) error {
 	// Releasing the catchup lock cancels its context. Live consumers belong
 	// to the worker and must outlive that lock.
@@ -173,13 +212,13 @@ func resume[K eventsourcing.ID](
 		return err
 	}
 	if !catchup {
-		resumable, err := canResume(catchupCtx, subscriber, projection.Name(), after, catchUpWindow)
+		resumable, err := canResume(catchupCtx, subscriber, projection.Name(), after, catchUpWindow, recovering)
 		if err != nil {
 			return faults.Errorf("checking if the consumer can resume: %w", err)
 		}
 		if resumable {
 			logger.Info("There is nothing to catchup. Starting consumer from the last position")
-			return startConsuming(workerCtx, name, nil, subscriber, projection)
+			return startConsuming(workerCtx, name, nil, subscriber, projection, WithLostHandler[K](onLost))
 		}
 		logger.Info("The message bus may no longer have all the events since the last position. Catching up", "after", after)
 	}
@@ -197,6 +236,7 @@ func resume[K eventsourcing.ID](
 			projection:  projection,
 			resumeStore: resumeStore,
 			offset:      offset,
+			onLost:      onLost,
 		}
 		return h.run(catchupCtx, workerCtx, after, catchup)
 	}
@@ -223,7 +263,7 @@ func resume[K eventsourcing.ID](
 		if time.Since(start) < catchUpWindow {
 			// The transition is internal. Only events reach the projection handler.
 			startTime := until.Time().Add(-offset)
-			err := startConsuming(workerCtx, name, &startTime, subscriber, projection)
+			err := startConsuming(workerCtx, name, &startTime, subscriber, projection, WithLostHandler[K](onLost))
 			if err != nil {
 				return faults.Errorf("starting to consume after catch up: %w", err)
 			}
@@ -321,11 +361,12 @@ func retryForever(ctx context.Context, fn func() error, failed func(err error, w
 }
 
 // canResume reports whether a projection that finished its catchup can go straight to the message bus.
-func canResume[K eventsourcing.ID](ctx context.Context, subscriber Consumer[K], projectionName string, caughtUp eventid.EventID, window time.Duration) (bool, error) {
+func canResume[K eventsourcing.ID](ctx context.Context, subscriber Consumer[K], projectionName string, caughtUp eventid.EventID, window time.Duration, recovering bool) (bool, error) {
 	if r, ok := subscriber.(Resumer); ok {
 		return r.CanResume(ctx, projectionName)
 	}
-	return time.Since(caughtUp.Time()) < window, nil
+	// after losing messages, the time says nothing
+	return !recovering && time.Since(caughtUp.Time()) < window, nil
 }
 
 func startConsuming[K eventsourcing.ID](

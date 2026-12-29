@@ -90,7 +90,6 @@ type fakeBus struct {
 	messages  []busMessage
 	first     int // the ones before were removed
 	committed int // next message to consume, or -1
-	running   bool
 	starts    int
 	// onStart is called before starting the consumer
 	onStart func()
@@ -109,11 +108,11 @@ func (b *fakeBus) publish(at time.Time, events ...*eventsourcing.Event[ulid.ULID
 	}
 }
 
-// expire removes the messages from before the given time. Losing messages while they are being consumed is another problem.
+// expire removes the messages from before the given time.
 func (b *fakeBus) expire(before time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for !b.running && b.first < len(b.messages) && b.messages[b.first].at.Before(before) {
+	for b.first < len(b.messages) && b.messages[b.first].at.Before(before) {
 		b.first++
 	}
 }
@@ -174,16 +173,15 @@ func (b *fakeBus) StartConsumer(ctx context.Context, startTime *time.Time, _ str
 	case startTime != nil:
 		b.committed = b.since(*startTime)
 	}
-	b.running = true
 
 	go func() {
-		defer func() {
-			b.mu.Lock()
-			b.running = false
-			b.mu.Unlock()
-		}()
 		for ctx.Err() == nil {
 			b.mu.Lock()
+			if b.committed < b.first {
+				b.mu.Unlock()
+				opts.Lost(ErrMessagesLost)
+				return
+			}
 			var next *eventsourcing.Event[ulid.ULID]
 			if b.committed < len(b.messages) {
 				next = b.messages[b.committed].event
@@ -430,6 +428,88 @@ func TestHandoffKeepsTheOrderOfTheVersions(t *testing.T) {
 	})
 }
 
+// A running projection that is so slow that the bus removes messages gets them from the event store.
+func TestHandoffRecoversLostMessages(t *testing.T) {
+	virtualTime(t, func(t *testing.T) {
+		f := newHandoffFixture(t)
+		publish := func() *eventsourcing.Event[ulid.ULID] {
+			e := eventAt(time.Now())
+			f.repo.commit(e)
+			f.bus.publish(time.Now(), e)
+			time.Sleep(time.Second)
+			return e
+		}
+		defer f.start()()
+		elapse(5 * time.Second)
+		f.requireDone()
+
+		first := publish()
+		stuck := eventAt(time.Now())
+		f.proj.setFailOn(stuck.ID)
+		f.repo.commit(stuck)
+		f.bus.publish(time.Now(), stuck)
+		missed := publish()
+		f.bus.expire(time.Now())
+		elapse(time.Minute)
+		f.proj.setFailOn(eventid.Zero)
+		elapse(time.Minute)
+
+		f.requireHandled(MessageKindLive, first)
+		f.requireHandled(MessageKindCatchup, stuck)
+		f.requireHandled(MessageKindCatchup, missed)
+		f.requireDone()
+		require.Equal(t, 2, f.bus.starts)
+
+		live := publish()
+		elapse(time.Second)
+		f.requireHandled(MessageKindLive, live)
+		require.Equal(t, 2, f.bus.starts)
+	})
+}
+
+// lossyConsumer reports that it lost messages in its first start, and cannot tell if it can resume.
+type lossyConsumer struct {
+	mu     sync.Mutex
+	starts int
+}
+
+func (*lossyConsumer) Topic() string { return "accounts" }
+
+func (c *lossyConsumer) StartConsumer(_ context.Context, _ *time.Time, _ string, _ ConsumerHandler[ulid.ULID], options ...ConsumerOption[ulid.ULID]) error {
+	var opts ConsumerOptions[ulid.ULID]
+	for _, o := range options {
+		o(&opts)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.starts++
+	if c.starts == 1 {
+		go opts.Lost(ErrMessagesLost)
+	}
+	return nil
+}
+
+// After losing messages, a catchup from a moment ago is not a reason to skip the replay.
+func TestProjectReplaysAfterLosingMessagesWithoutResumer(t *testing.T) {
+	virtualTime(t, func(t *testing.T) {
+		missed := eventAt(time.Now().Add(-90 * time.Second))
+		repo, consumer, proj, tokens := &writtenRepo{}, &lossyConsumer{}, &recordingProjection{}, &tokenStore{}
+		repo.commit(missed)
+		done := Token{Done: true, EventID: eventid.NewWithTime(time.Now().Add(-2 * time.Minute))}
+		require.NoError(t, tokens.Put(t.Context(), tokenKey, done.String()))
+
+		projector := Project(quiet, nil, repo, consumer, proj, tokens, 1)
+		_, err := projector.Start(t.Context())
+		require.NoError(t, err)
+		elapse(10 * time.Second)
+		projector.Stop(context.Background())
+
+		require.Equal(t, 2, consumer.starts)
+		require.Len(t, proj.handled(), 1)
+		require.Equal(t, missed.ID, proj.handled()[0].Message.ID)
+	})
+}
+
 // A failure of the event store does not stop the projection.
 func TestHandoffRetriesTheEventStore(t *testing.T) {
 	virtualTime(t, func(t *testing.T) {
@@ -562,7 +642,13 @@ func simulateHandoff(t *testing.T, seed uint64, long bool, retention time.Durati
 	time.Sleep(upTo(20 * time.Minute))
 	for range 12 {
 		start()
-		time.Sleep(upTo(4 * time.Minute))
+		for range 4 {
+			time.Sleep(upTo(time.Minute))
+			// also while it is running
+			if retention > 0 {
+				bus.expire(time.Now().Add(forwarderClock - retention))
+			}
+		}
 		stop()
 		time.Sleep(time.Second + upTo(5*time.Minute))
 		if retention > 0 {

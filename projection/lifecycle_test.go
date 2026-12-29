@@ -64,7 +64,7 @@ func TestConsumerOutlivesCatchupLock(t *testing.T) {
 		repo := replayRepo(func(context.Context) ([]*eventsourcing.Event[ulid.ULID], error) {
 			return []*eventsourcing.Event[ulid.ULID]{{ID: eventid.TimeOnly(time.Unix(1, 0))}}, nil
 		})
-		err := resume(ctx, slog.Default(), func(string) dist.Locker { return &testLock{} }, repo, "t", 1, consumer, testProjection{}, tokens)
+		err := resume(ctx, slog.Default(), func(string) dist.Locker { return &testLock{} }, repo, "t", 1, consumer, testProjection{}, tokens, false, nil)
 		require.NoError(t, err)
 		require.True(t, tokens["p:t#1"].Done)
 		require.NotNil(t, consumer.ctx)
@@ -134,7 +134,7 @@ func TestEmptyWindowAdvancesReplay(t *testing.T) {
 	defer cancel()
 	repo := &emptyWindowRepo{}
 	proj := testProjection{options: CatchUpOptions{CatchUpWindow: 5 * time.Millisecond}}
-	err := resume(ctx, slog.Default(), nil, repo, "t", 1, &testConsumer{}, proj, resumeTokens{})
+	err := resume(ctx, slog.Default(), nil, repo, "t", 1, &testConsumer{}, proj, resumeTokens{}, false, nil)
 	require.NoError(t, err)
 	require.NotEqual(t, eventid.Zero, repo.firstEnd)
 	require.Equal(t, repo.firstEnd, repo.secondStart)

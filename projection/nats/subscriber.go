@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -355,23 +356,59 @@ func (s *Subscriber[K]) StartConsumer(ctx context.Context, startTime *time.Time,
 		}
 	}
 
+	progresses := map[uint32]*progress{}
+	if opts.Lost != nil {
+		for _, part := range s.topic.Partitions {
+			natsTopic, err := snats.ComposeTopic(s.topic.Topic, part)
+			if err != nil {
+				return faults.Wrap(err)
+			}
+			progresses[part], err = newProgress(s.js, natsTopic, groupName, positions[part])
+			if err != nil {
+				return err
+			}
+		}
+	}
+
 	var subs []*nats.Subscription
+	workerCtx := ctx
+	ctx, stop := context.WithCancel(ctx)
 	defer func() {
 		if er == nil {
 			return
 		}
 		// it can be started again
+		stop()
 		for _, sub := range subs {
 			_ = sub.Unsubscribe()
 		}
 	}()
+
+	// handling is held by the messages being handled, and stopping waits for them
+	var handling sync.RWMutex
+	lostCh := make(chan error, 1)
+	lost := func(err error) {
+		select {
+		case lostCh <- err:
+		default:
+		}
+		stop()
+	}
 	for _, part := range s.topic.Partitions {
 		natsTopic, err := snats.ComposeTopic(s.topic.Topic, part)
 		if err != nil {
 			return faults.Wrap(err)
 		}
 
+		progress := progresses[part]
 		callback := func(m *nats.Msg) {
+			handling.RLock()
+			defer handling.RUnlock()
+			if ctx.Err() != nil {
+				_ = m.Nak()
+				return
+			}
+
 			evt, er := s.codec.Decode(m.Data)
 			if er != nil {
 				logger.Error("unable to unmarshal event", "event", string(m.Data), log.Err(er))
@@ -379,6 +416,19 @@ func (s *Subscriber[K]) StartConsumer(ctx context.Context, startTime *time.Time,
 				return
 			}
 			seq := sequence(m)
+			if progress != nil && seq > 0 {
+				if err := progress.before(seq); err != nil {
+					// it is not acknowledged, so that the position of the consumer does not hide the missing ones
+					if errors.Is(err, projection.ErrMessagesLost) {
+						_ = m.Nak()
+						lost(err)
+						return
+					}
+					logger.Error("Failed to check if there are missing messages", "sequence", seq, log.Err(err))
+					_ = m.NakWithDelay(time.Second)
+					return
+				}
+			}
 			if opts.Filter == nil || opts.Filter(evt) {
 				er = handler(ctx, evt, part, seq)
 				if er != nil {
@@ -388,6 +438,9 @@ func (s *Subscriber[K]) StartConsumer(ctx context.Context, startTime *time.Time,
 				}
 			}
 
+			if progress != nil {
+				progress.done(seq)
+			}
 			if er := m.Ack(); er != nil {
 				logger.Error("Failed to ACK", "sequence", seq, "event", evt, log.Err(er))
 				return
@@ -404,21 +457,44 @@ func (s *Subscriber[K]) StartConsumer(ctx context.Context, startTime *time.Time,
 	s.subscriptions = append(s.subscriptions, subs...)
 	s.mu.Unlock()
 
+	if opts.Lost != nil {
+		go s.watch(ctx, progresses, lost)
+	}
 	go func() {
 		<-ctx.Done()
-		s.stopConsumer()
+		stop()
+		s.unsubscribe(subs)
+		handling.Lock()
+		defer handling.Unlock()
+		select {
+		case err := <-lostCh:
+			if workerCtx.Err() == nil {
+				opts.Lost(err)
+			}
+		default:
+		}
 	}()
 	return nil
 }
 
 func (s *Subscriber[K]) stopConsumer() {
+	s.mu.RLock()
+	subs := slices.Clone(s.subscriptions)
+	s.mu.RUnlock()
+	s.unsubscribe(subs)
+}
+
+// unsubscribe stops the subscriptions that were not stopped yet.
+func (s *Subscriber[K]) unsubscribe(subs []*nats.Subscription) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.subscriptions == nil {
-		return
-	}
 
-	for _, sub := range s.subscriptions {
+	for _, sub := range subs {
+		i := slices.Index(s.subscriptions, sub)
+		if i < 0 {
+			continue
+		}
+		s.subscriptions = slices.Delete(s.subscriptions, i, i+1)
 		err := sub.Unsubscribe()
 		if err != nil {
 			s.logger.Warn("Failed to unsubscribe", "topic", s.topic.Topic, log.Err(err))
@@ -426,8 +502,6 @@ func (s *Subscriber[K]) stopConsumer() {
 			s.logger.Info("Unsubscribed", "topic", s.topic.Topic)
 		}
 	}
-
-	s.subscriptions = nil
 }
 
 func sequence(m *nats.Msg) uint64 {

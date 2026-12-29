@@ -5,6 +5,7 @@ package kafka
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/IBM/sarama"
 	"github.com/stretchr/testify/require"
@@ -45,10 +46,12 @@ func TestKafkaPositions(t *testing.T) {
 
 	ctx := t.Context()
 	sub := newSubscriber(t, ctx, f.topic)
-	// a partition that was added later is consumed from the beginning
-	require.NoError(t, sub.CheckPosition(ctx, `{"0":4}`))
 	// partitions cannot be removed, so it is another topic
 	require.ErrorIs(t, sub.CheckPosition(ctx, `{"0":4,"1":1,"2":0}`), projection.ErrPositionExpired)
+	// all the messages of a partition that was added later are needed
+	require.ErrorIs(t, sub.CheckPosition(ctx, `{"0":4}`), projection.ErrPositionExpired)
+	require.NoError(t, f.admin.CreatePartitions(f.topic, 3, nil, false))
+	require.Eventually(t, func() bool { return sub.CheckPosition(ctx, `{"0":4,"1":1}`) == nil }, 20*time.Second, 200*time.Millisecond)
 	// and so it is if it has less messages
 	require.ErrorIs(t, sub.CheckPosition(ctx, `{"0":100,"1":1}`), projection.ErrPositionExpired)
 }

@@ -63,6 +63,8 @@ type ConsumerOptions[K eventsourcing.ID] struct {
 	AckWait time.Duration
 	// StartPosition is where to start from, as returned by [Positioner]. It takes precedence over the start time.
 	StartPosition string
+	// Lost is called when the consumer stops because it missed messages. See [WithLostHandler].
+	Lost func(error)
 }
 
 type ConsumerOption[K eventsourcing.ID] func(*ConsumerOptions[K])
@@ -86,6 +88,16 @@ func WithStartPosition[K eventsourcing.ID](position string) ConsumerOption[K] {
 	}
 }
 
+// WithLostHandler sets the function called when a running consumer finds out that the message bus removed messages
+// before they were consumed. It is called once, with [ErrMessagesLost], after the consumer has stopped by itself.
+//
+// Without it, or if the consumer does not support it, the messages that are left are consumed.
+func WithLostHandler[K eventsourcing.ID](lost func(error)) ConsumerOption[K] {
+	return func(o *ConsumerOptions[K]) {
+		o.Lost = lost
+	}
+}
+
 type Consumer[K eventsourcing.ID] interface {
 	Topic() string
 	// returns the subscriber Positions. The first Position should be 1
@@ -105,6 +117,9 @@ type Resumer interface {
 
 // ErrPositionExpired is returned for a position that the message bus no longer has, or that is not of this consumer.
 var ErrPositionExpired = errors.New("the message bus no longer has all the messages after the position")
+
+// ErrMessagesLost is given to the lost handler of a consumer. See [WithLostHandler].
+var ErrMessagesLost = errors.New("the message bus removed messages before they were consumed")
 
 // Positioner is implemented by a [Consumer] that can start from a position of the message bus.
 //

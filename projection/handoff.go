@@ -33,6 +33,7 @@ type handoff[K eventsourcing.ID] struct {
 	projection  Projection[K]
 	resumeStore store.KVStore
 	offset      time.Duration
+	onLost      func(error)
 }
 
 // run replays the events after the given one and starts the consumer, which lives as long as workerCtx.
@@ -67,7 +68,7 @@ func (h handoff[K]) run(ctx, workerCtx context.Context, after eventid.EventID, i
 			return err
 		}
 
-		err = startConsuming(workerCtx, h.name, nil, h.subscriber, h.projection, WithStartPosition[K](position))
+		err = startConsuming(workerCtx, h.name, nil, h.subscriber, h.projection, WithStartPosition[K](position), WithLostHandler[K](h.onLost))
 		if errors.Is(err, ErrPositionExpired) {
 			h.logExpired(err)
 			position, after = "", until

@@ -79,11 +79,10 @@ var (
 )
 
 type Subscriber[K eventsourcing.ID] struct {
-	logger     *slog.Logger
-	client     sarama.Client
-	topic      string
-	partitions []int32
-	codec      sink.Codec[K]
+	logger *slog.Logger
+	client sarama.Client
+	topic  string
+	codec  sink.Codec[K]
 
 	mu            sync.Mutex
 	shutdownHooks []func()
@@ -107,8 +106,7 @@ func NewSubscriberWithClient[K eventsourcing.ID, PK eventsourcing.IDPt[K]](
 		logger.Warn("Messages can be skipped. Set Consumer.Offsets.Initial to OffsetOldest in the Kafka client", "topic", topic)
 	}
 
-	partitions, err := client.Partitions(topic)
-	if err != nil {
+	if _, err := client.Partitions(topic); err != nil {
 		return nil, faults.Errorf("getting partitions: %w", err)
 	}
 	s := &Subscriber[K]{
@@ -116,10 +114,9 @@ func NewSubscriberWithClient[K eventsourcing.ID, PK eventsourcing.IDPt[K]](
 			"subscriber", "kafka",
 			"id", "subscriber-"+shortid.MustGenerate(),
 		),
-		client:     client,
-		topic:      topic,
-		partitions: partitions,
-		codec:      sink.JSONCodec[K, PK]{},
+		client: client,
+		topic:  topic,
+		codec:  sink.JSONCodec[K, PK]{},
 	}
 
 	for _, o := range options {
@@ -148,6 +145,15 @@ func (s *Subscriber[K]) AddShutdownHook(hook func()) {
 
 func (s *Subscriber[K]) Topic() (topic string) {
 	return s.topic
+}
+
+// partitions returns the current partitions of the topic, since they can be added at any time.
+func (s *Subscriber[K]) partitions() ([]int32, error) {
+	if err := s.client.RefreshMetadata(s.topic); err != nil {
+		return nil, faults.Errorf("refreshing topic '%s': %w", s.topic, err)
+	}
+	partitions, err := s.client.Partitions(s.topic)
+	return partitions, faults.Wrapf(err, "getting partitions of topic '%s'", s.topic)
 }
 
 // getOffset gets an offset of a partition, waiting for the partition to have a leader.
@@ -182,8 +188,12 @@ func isLeaderError(err error) bool {
 }
 
 func (s *Subscriber[K]) positions(ctx context.Context, startTime time.Time) (map[int32]int64, error) {
+	partitions, err := s.partitions()
+	if err != nil {
+		return nil, err
+	}
 	bms := map[int32]int64{}
-	for _, p := range s.partitions {
+	for _, p := range partitions {
 		// read first, so that a message arriving in between is not skipped
 		end, err := s.getOffset(ctx, p, sarama.OffsetNewest)
 		if err != nil {
@@ -227,12 +237,16 @@ func (s *Subscriber[K]) parsePosition(ctx context.Context, position string) (map
 	if err := json.Unmarshal([]byte(position), &offsets); err != nil {
 		return nil, faults.Errorf("position '%s' is not of Kafka: %w: %w", position, projection.ErrPositionExpired, err)
 	}
+	partitions, err := s.partitions()
+	if err != nil {
+		return nil, err
+	}
 	for p := range offsets {
-		if !slices.Contains(s.partitions, p) {
+		if !slices.Contains(partitions, p) {
 			return nil, faults.Errorf("topic '%s' has no partition %d: %w", s.topic, p, projection.ErrPositionExpired)
 		}
 	}
-	for _, p := range s.partitions {
+	for _, p := range partitions {
 		oldest, err := s.getOffset(ctx, p, sarama.OffsetOldest)
 		if err != nil {
 			return nil, faults.Errorf("getting oldest offset of partition %d: %w", p, err)
@@ -243,8 +257,11 @@ func (s *Subscriber[K]) parsePosition(ctx context.Context, position string) (map
 		}
 		offset, ok := offsets[p]
 		if !ok {
-			// added to the topic after the position was recorded
-			offsets[p] = oldest
+			// Added to the topic after the position was recorded, so all of its messages are needed
+			if oldest > 0 {
+				return nil, faults.Errorf("topic '%s' partition %d, added later, starts at %d: %w", s.topic, p, oldest, projection.ErrPositionExpired)
+			}
+			offsets[p] = 0
 			continue
 		}
 		// after the end means that the topic was recreated
@@ -265,12 +282,16 @@ func (s *Subscriber[K]) CanResume(ctx context.Context, projName string) (bool, e
 	if err != nil {
 		return false, faults.Errorf("creating Kafka admin: %w", err)
 	}
-	committed, err := admin.ListConsumerGroupOffsets(gID, map[string][]int32{s.topic: s.partitions})
+	partitions, err := s.partitions()
+	if err != nil {
+		return false, err
+	}
+	committed, err := admin.ListConsumerGroupOffsets(gID, map[string][]int32{s.topic: partitions})
 	if err != nil {
 		return false, faults.Errorf("getting offsets of consumer group '%s': %w", gID, err)
 	}
 
-	for _, p := range s.partitions {
+	for _, p := range partitions {
 		block := committed.GetBlock(s.topic, p)
 		if block == nil {
 			return false, nil
@@ -349,6 +370,49 @@ func (s *Subscriber[K]) StartConsumer(ctx context.Context, startTime *time.Time,
 	return consumer.start(ctx, group)
 }
 
+// checkLost returns ErrMessagesLost if the topic removed messages of the claim that the group did not consume.
+//
+// Whether the offset expired while the group was consuming, stopped or rebalancing, Kafka does not continue from it.
+// The client then silently starts from Consumer.Offsets.Initial, as it does for a partition without an offset.
+func (c *Consumer[K]) checkLost(ctx context.Context, claim sarama.ConsumerGroupClaim) error {
+	if claim.InitialOffset() >= 0 {
+		return nil
+	}
+
+	p := claim.Partition()
+	gID := groupID(c.projName, c.topic)
+	// it is not closed because that would close the client
+	admin, err := sarama.NewClusterAdminFromClient(c.sub.client)
+	if err != nil {
+		return faults.Errorf("creating Kafka admin: %w", err)
+	}
+	offsets, err := admin.ListConsumerGroupOffsets(gID, map[string][]int32{c.topic: {p}})
+	if err != nil {
+		return faults.Errorf("getting offsets of consumer group '%s': %w", gID, err)
+	}
+	block := offsets.GetBlock(c.topic, p)
+	if block != nil && !errors.Is(block.Err, sarama.ErrNoError) {
+		return faults.Errorf("getting offset of consumer group '%s' for partition %d: %w", gID, p, block.Err)
+	}
+	if block != nil && block.Offset >= 0 {
+		return faults.Errorf("topic '%s' partition %d no longer has the offset %d: %w", c.topic, p, block.Offset, projection.ErrMessagesLost)
+	}
+
+	// Without an offset, it is a partition that was added to the topic. Nothing is lost if it is consumed from the start.
+	at := sarama.OffsetOldest
+	if claim.InitialOffset() == sarama.OffsetNewest {
+		at = sarama.OffsetNewest
+	}
+	first, err := c.sub.getOffset(ctx, p, at)
+	if err != nil {
+		return faults.Errorf("getting the first offset of partition %d: %w", p, err)
+	}
+	if first > 0 {
+		return faults.Errorf("topic '%s' partition %d has no committed offset and starts at %d: %w", c.topic, p, first, projection.ErrMessagesLost)
+	}
+	return nil
+}
+
 // start waits for the first successful setup or a terminal startup error.
 // Sarama calls Setup again on every rebalance.
 func (c *Consumer[K]) start(ctx context.Context, group sarama.ConsumerGroup) error {
@@ -357,14 +421,34 @@ func (c *Consumer[K]) start(ctx context.Context, group sarama.ConsumerGroup) err
 			if err := group.Close(); err != nil {
 				c.logger.Error("Closing consumer group", log.Err(err))
 			}
+			if err := c.lostErr(); err != nil && ctx.Err() == nil {
+				c.opts.Lost(err)
+			}
 		}()
+		bo := backoff.NewExponentialBackOff()
+		bo.MaxInterval = 10 * time.Second
+		bo.MaxElapsedTime = 0
 		for ctx.Err() == nil {
-			if err := group.Consume(ctx, []string{c.topic}, c); err != nil {
-				c.signalReady(err)
-				if ctx.Err() == nil && !errors.Is(err, sarama.ErrClosedConsumerGroup) {
-					c.logger.Error("Error from consumer", log.Err(err))
-				}
+			err := group.Consume(ctx, []string{c.topic}, c)
+			if c.lostErr() != nil {
 				return
+			}
+			if err == nil {
+				bo.Reset()
+				continue
+			}
+			if ctx.Err() != nil || errors.Is(err, sarama.ErrClosedConsumerGroup) {
+				c.signalReady(err)
+				return
+			}
+			c.logger.Error("Error from consumer", log.Err(err))
+			// a failure to start is returned to the caller, which can start it again
+			if c.signalReady(err) {
+				return
+			}
+			select {
+			case <-time.After(bo.NextBackOff()):
+			case <-ctx.Done():
 			}
 		}
 	}()
@@ -377,8 +461,19 @@ func (c *Consumer[K]) start(ctx context.Context, group sarama.ConsumerGroup) err
 	}
 }
 
-func (c *Consumer[K]) signalReady(err error) {
-	c.readyOnce.Do(func() { c.ready <- err })
+// signalReady reports whether it was the first signal, which is the result of the start.
+func (c *Consumer[K]) signalReady(err error) (first bool) {
+	c.readyOnce.Do(func() {
+		c.ready <- err
+		first = true
+	})
+	return first
+}
+
+func (c *Consumer[K]) lostErr() error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.lost
 }
 
 // Consumer represents a Sarama consumer group consumer
@@ -394,6 +489,7 @@ type Consumer[K eventsourcing.ID] struct {
 
 	mu     sync.RWMutex
 	subPos map[int32]int64
+	lost   error
 }
 
 func (c *Consumer[K]) SubPos() map[int32]int64 {
@@ -450,6 +546,24 @@ func (c *Consumer[K]) Cleanup(session sarama.ConsumerGroupSession) error {
 // Once the Messages() channel is closed, the Handler must finish its processing
 // loop and exit.
 func (c *Consumer[K]) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
+	if err := c.checkLost(session.Context(), claim); err != nil {
+		if session.Context().Err() != nil {
+			return nil
+		}
+		if !errors.Is(err, projection.ErrMessagesLost) {
+			c.logger.Error("Failed to check if there are missing messages", "partition", claim.Partition(), log.Err(err))
+			return err
+		}
+		if c.opts.Lost != nil {
+			c.mu.Lock()
+			c.lost = err
+			c.mu.Unlock()
+			// it ends the session
+			return err
+		}
+		c.logger.Warn("Messages were lost. Consuming the ones that are left", "partition", claim.Partition(), log.Err(err))
+	}
+
 	// NOTE:
 	// Do not move the code below to a goroutine.
 	// The `ConsumeClaim` itself is called within a goroutine, see:
