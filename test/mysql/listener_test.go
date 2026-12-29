@@ -95,6 +95,10 @@ func TestListener(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			errs := feeding(ctx, cfg, tt.partitionSlots, data, eventsTable)
 
+			// Gives time for the feeds to be reading the binlog. An event that is being saved when a new feed starts
+			// is forwarded again if the feed restarts before there is a newer one.
+			time.Sleep(2 * time.Second)
+
 			acc, err := test.NewAccount("Paulo", 100)
 			require.NoError(t, err)
 			acc.Deposit(10)
