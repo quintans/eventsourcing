@@ -22,11 +22,19 @@ import (
 const (
 	driverName        = "postgres"
 	pgUniqueViolation = "23505"
+	pgSerialization   = "40001"
+	pgDeadlock        = "40P01"
 )
 
 func isDup(err error) bool {
 	var pgerr *pq.Error
 	return errors.As(err, &pgerr) && pgerr.Code == pgUniqueViolation
+}
+
+// isRetriable reports whether the transaction failed because of another one.
+func isRetriable(err error) bool {
+	var pgerr *pq.Error
+	return errors.As(err, &pgerr) && (pgerr.Code == pgDeadlock || pgerr.Code == pgSerialization)
 }
 
 // Event is the event data stored in the database
@@ -41,6 +49,10 @@ type config[K eventsourcing.ID] struct {
 
 type Option[K eventsourcing.ID, PK eventsourcing.IDPt[K]] func(*config[K])
 
+// WithTxHandler adds a handler that is called with every saved event, inside the transaction that saves it.
+//
+// If there is a deadlock, the transaction is executed again and the handler is called again with the same event.
+// So, besides changing the database with the transaction, it should have no other effects.
 func WithTxHandler[K eventsourcing.ID, PK eventsourcing.IDPt[K]](txHandler store.InTxHandler[K]) Option[K, PK] {
 	return func(c *config[K]) {
 		c.TxHandlers = append(c.TxHandlers, txHandler)
@@ -140,7 +152,7 @@ func NewStore[K eventsourcing.ID, PK eventsourcing.IDPt[K]](db *sql.DB, options 
 
 	dbx := sqlx.NewDb(db, driverName)
 	r := &EsRepository[K, PK]{
-		Repository: sqlstore.New[K, PK](dbx, sqlstore.Dialect{IsDuplicate: isDup}, cfg.Config),
+		Repository: sqlstore.New[K, PK](dbx, sqlstore.Dialect{IsDuplicate: isDup, IsRetriable: isRetriable}, cfg.Config),
 		publish:    cfg.publish,
 	}
 

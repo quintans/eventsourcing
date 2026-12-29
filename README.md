@@ -466,6 +466,8 @@ A consistent projection is written in the transaction that saves the events, the
 
 This is the easiest to implement and the projection is immediately available, but it has an impact on the performance of the writes.
 
+Two transactions that update the same rows of a projection in a different order can block each other. The database ends one of them with a deadlock error, and the PostgreSQL and MySQL stores execute it again, up to 10 times. The handler is then called again with the same event, so it should only change the database, with the transaction in its context. If the transaction was started by the application, with `TxRunner`, it gets the error and has to repeat it.
+
 #### Migrating a consistent projection
 
 `MigrateConsistentProjection` rebuilds a consistent projection into a new table. It is only available for PostgreSQL.

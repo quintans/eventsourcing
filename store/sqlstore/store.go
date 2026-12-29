@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/avast/retry-go/v3"
 	"github.com/jmoiron/sqlx"
 	"github.com/quintans/faults"
 
@@ -29,10 +30,26 @@ const (
 	eventCols = "id, aggregate_id, aggregate_id_hash, aggregate_version, aggregate_kind, kind, body, created_at, migration, migrated, " + store.MetadataColumn
 )
 
+const (
+	// saveAttempts is how many times a transaction is executed when it is ended by the database.
+	saveAttempts = 10
+
+	handlersSavepoint = "es_tx_handlers"
+)
+
+// errTransactionLost is when the database ended the transaction and a transaction handler did not return the error.
+var errTransactionLost = errors.New("the transaction ended while calling the transaction handlers")
+
 // Dialect is what differs between the SQL databases.
 type Dialect struct {
 	// IsDuplicate reports whether the error is a unique constraint violation.
 	IsDuplicate func(error) bool
+	// IsRetriable reports whether the database ended the transaction because of a conflict with another one, such as
+	// a deadlock, and it can succeed if it is executed again. If it is nil, no transaction is executed again.
+	IsRetriable func(error) bool
+	// ImplicitRollback is for the databases that roll back the whole transaction in a deadlock and accept
+	// the next statements as if nothing had happened, outside of any transaction.
+	ImplicitRollback bool
 }
 
 // Event is the event data stored in the database
@@ -153,7 +170,44 @@ func (r *Repository[K, PK]) IsSnapshotEnabled() bool {
 	return r.cfg.SnapshotsTable != ""
 }
 
+// SaveEvent saves the events and calls the transaction handlers, in a transaction.
+//
+// If the database ends the transaction because of a deadlock, it is executed again, including the handlers.
+// It is not when the transaction comes in the context, because only its owner can execute everything that is in it.
 func (r *Repository[K, PK]) SaveEvent(ctx context.Context, eRec *eventsourcing.EventRecord[K]) (eventid.EventID, uint32, error) {
+	var id eventid.EventID
+	var version uint32
+	err := r.withRetry(ctx, func() error {
+		var err error
+		id, version, err = r.saveEvent(ctx, eRec)
+		return err
+	})
+	if err != nil {
+		return eventid.Zero, 0, err
+	}
+
+	return id, version, nil
+}
+
+func (r *Repository[K, PK]) withRetry(ctx context.Context, fn func() error) error {
+	if store.TxFromContext(ctx) != nil {
+		return fn()
+	}
+	return retry.Do(
+		fn,
+		retry.RetryIf(func(err error) bool {
+			return errors.Is(err, errTransactionLost) || r.dialect.IsRetriable != nil && r.dialect.IsRetriable(err)
+		}),
+		retry.Context(ctx),
+		retry.Attempts(saveAttempts),
+		retry.Delay(5*time.Millisecond),
+		retry.MaxJitter(50*time.Millisecond),
+		retry.MaxDelay(500*time.Millisecond),
+		retry.LastErrorOnly(true),
+	)
+}
+
+func (r *Repository[K, PK]) saveEvent(ctx context.Context, eRec *eventsourcing.EventRecord[K]) (eventid.EventID, uint32, error) {
 	version := eRec.Version
 	var id eventid.EventID
 	err := r.WithTx(ctx, func(c context.Context, tx store.Session) error {
@@ -279,10 +333,28 @@ func (r *Repository[K, PK]) applyTxHandlers(ctx context.Context, event *Event) e
 	if err != nil {
 		return err
 	}
+	// A handler can hide the error of a deadlock. If the transaction is gone, so is the savepoint.
+	var tx store.Session
+	if r.dialect.ImplicitRollback {
+		tx = store.TxFromContext(ctx)
+	}
+	if tx != nil {
+		if _, err := tx.ExecContext(ctx, "SAVEPOINT "+handlersSavepoint); err != nil {
+			return faults.Errorf("creating the savepoint of the transaction handlers: %w", err)
+		}
+	}
 	for _, handler := range r.cfg.TxHandlers {
 		err := handler(store.NewInTxHandlerContext(ctx, e))
 		if err != nil {
 			return faults.Wrap(err)
+		}
+	}
+	if tx != nil {
+		if _, err := tx.ExecContext(ctx, "RELEASE SAVEPOINT "+handlersSavepoint); err != nil {
+			if ctx.Err() != nil {
+				return faults.Wrap(err)
+			}
+			return faults.Errorf("%w: %w", errTransactionLost, err)
 		}
 	}
 
