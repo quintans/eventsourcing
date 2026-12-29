@@ -170,6 +170,8 @@ worker.RunSingleBalancer(ctx, logger, forwarder, 5*time.Second)
 
 The MySQL feed reads the binlog as a replica of MariaDB by default. If the server is MySQL, add the option `mysql.WithFlavour[ids.AggID]("mysql")` to `NewFeed`, so that it uses the replication settings of MySQL.
 
+The user of the feed needs to select from the events table, and the `REPLICATION SLAVE` and `REPLICATION CLIENT` privileges.
+
 ### Projection
 
 A projection handles the events, coming first from the event store during the catchup and then from the message bus.
@@ -560,6 +562,10 @@ The PostgreSQL feed reads from a replication slot, which only has the events sav
 
 If the server invalidated the slot, because of `max_slot_wal_keep_size`, the feed stops with an error. Drop the slot, with `pg_drop_replication_slot`, and the feed recovers in its next run.
 
+The MySQL feed reads from the binlog, and the server removes its old files. If the feed has no position, because it is the first run, or if the server no longer has it, because the feed was stopped for too long, the feed first forwards the stored events that are missing, and then reads the binlog. It starts one minute before the last forwarded event (`mysql.WithFeedSafetyMargin`), so recent events can be forwarded again. It waits for the events that are being saved at that moment, without blocking new ones. If it restarts before there are newer events, it can forward those again.
+
+The position is the name of a binlog file and an offset. If the database moves to another server, or its binlog is reset, a file with the same name can exist with other content, and the feed does not notice it. In that case, delete the resume tokens of the feed, and it forwards all the stored events again.
+
 #### Rebuilding a projection
 
 If a projection needs to be rebuilt, due to a breaking change, the best strategy is to create a **new** projection, replay all events, and switch to it when the catchup is done. This way there is never downtime for a projection.
@@ -862,6 +868,7 @@ Breaking changes in the latest revision:
 - **The last minute of a replay is read with a single query.** With many events per second, reduce `CatchUpOptions.StartOffset` to use less memory. Through gRPC, it has to fit in one response: `NewGrpcRepository` no longer limits its size to 4 MB, but its timeout may have to be raised.
 - `jsoncodec` no longer changes the global jsoniter configuration.
 - **The PostgreSQL feed forwards the stored events when its replication slot is missing**, including all the existing events on its first run. It needs PostgreSQL 12 or later and select permission on the events table. Its resume tokens now include an event ID. Tokens saved by older releases are accepted, but if the slot is missing all the events are forwarded again. An older release cannot read the new tokens.
+- **The MySQL feed forwards the stored events when the server does not have its position in the binlog**, including all the existing events on its first run, instead of skipping the ones that are no longer in the binlog, or failing. Its user needs select permission on the events table and `REPLICATION CLIENT`. Its resume tokens now include an event ID. Tokens saved by older releases are accepted, but if their position is lost all the events are forwarded again. An older release cannot read the new tokens.
 
 ### Adding the idempotency key to a large events table
 

@@ -4,11 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log/slog"
 	"runtime/debug"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,14 +27,13 @@ import (
 	"github.com/quintans/eventsourcing/store"
 )
 
-const resumeTokenSep = ":"
-
 type Feed[K eventsourcing.ID, PK eventsourcing.IDPt[K]] struct {
 	logger                *slog.Logger
 	config                DBConfig
 	eventsTable           string
 	flavour               string
 	backoffMaxElapsedTime time.Duration
+	safetyMargin          time.Duration
 	sinker                sink.Sinker[K]
 	filter                *store.Filter
 }
@@ -59,6 +58,17 @@ func WithBackoffMaxElapsedTime[K eventsourcing.ID, PK eventsourcing.IDPt[K]](dur
 	}
 }
 
+// WithFeedSafetyMargin sets how far before the last forwarded event the feed starts reading the stored events,
+// when the server no longer has its position in the binlog. The default is one minute.
+//
+// Events do not commit in the order of their IDs. One that took longer than this to commit can be missed
+// if the position is lost. The events inside the margin are forwarded again.
+func WithFeedSafetyMargin[K eventsourcing.ID, PK eventsourcing.IDPt[K]](margin time.Duration) FeedOption[K, PK] {
+	return func(p *Feed[K, PK]) {
+		p.safetyMargin = margin
+	}
+}
+
 func WithFilter[K eventsourcing.ID, PK eventsourcing.IDPt[K]](filter *store.Filter) FeedOption[K, PK] {
 	return func(p *Feed[K, PK]) {
 		p.filter = filter
@@ -73,6 +83,12 @@ type DBConfig struct {
 	Password string
 }
 
+// NewFeed creates a feed that reads the binlog.
+//
+// If it has no position in the binlog, because it is the first run, or if the server no longer has it,
+// the feed first forwards the stored events that were not forwarded yet. For that, the user of the connection
+// must be able to select from the events table, besides having the replication privileges
+// (REPLICATION SLAVE and REPLICATION CLIENT).
 func NewFeed[K eventsourcing.ID, PK eventsourcing.IDPt[K]](logger *slog.Logger, config DBConfig, sinker sink.Sinker[K], opts ...FeedOption[K, PK]) (*Feed[K, PK], error) {
 	feed := &Feed[K, PK]{
 		logger:                logger.With("feed", "mysql"),
@@ -80,10 +96,14 @@ func NewFeed[K eventsourcing.ID, PK eventsourcing.IDPt[K]](logger *slog.Logger, 
 		eventsTable:           "events",
 		flavour:               "mariadb",
 		backoffMaxElapsedTime: 10 * time.Second,
+		safetyMargin:          defaultSafetyMargin,
 		sinker:                sinker,
 	}
 	for _, o := range opts {
 		o(feed)
+	}
+	if feed.safetyMargin < 0 {
+		return nil, faults.Errorf("the safety margin cannot be negative, got %s", feed.safetyMargin)
 	}
 
 	return feed, nil
@@ -91,17 +111,15 @@ func NewFeed[K eventsourcing.ID, PK eventsourcing.IDPt[K]](logger *slog.Logger, 
 
 func (f *Feed[K, PK]) Run(ctx context.Context) error {
 	f.logger.Info("Starting Feed", "eventsTable", f.eventsTable)
-	// the binlog position of the last delivered transaction, in all partitions
-	var lastResumePosition mysql.Position
-	var lastResumeToken []byte
+	// the furthest position in all partitions
+	var pos position
 	err := f.sinker.ResumeTokens(ctx, func(resumeToken encoding.Base64) error {
-		p, err := parse(resumeToken.AsString())
+		p, err := parsePosition(resumeToken.AsString())
 		if err != nil {
 			return faults.Wrap(err)
 		}
-		if p.Compare(lastResumePosition) > 0 {
-			lastResumePosition = p
-			lastResumeToken = resumeToken
+		if p.after(pos) {
+			pos = p
 		}
 		return nil
 	})
@@ -114,12 +132,11 @@ func (f *Feed[K, PK]) Run(ctx context.Context) error {
 	b.MaxElapsedTime = f.backoffMaxElapsedTime
 
 	blh := &binlogHandler[K, PK]{
-		logger:          f.logger,
-		sinker:          f.sinker,
-		lastResumeToken: lastResumeToken,
-		backoff:         b,
-		eventsTable:     f.eventsTable,
-		filter:          f.filter,
+		logger:  f.logger,
+		sinker:  f.sinker,
+		pos:     pos,
+		backoff: b,
+		filter:  f.filter,
 	}
 
 	// the canal being run, so that it can be closed when the context is done
@@ -136,8 +153,8 @@ func (f *Feed[K, PK]) Run(ctx context.Context) error {
 	})
 	defer stop()
 
-	// where to resume from. Without a position the binlog is read from its beginning.
-	pos := lastResumePosition
+	// the backfill being run, so that a retry continues it
+	var bf backfill
 
 	return backoff.Retry(func() error {
 		// A canal cannot be run again once it stops, so every attempt has its own,
@@ -145,6 +162,17 @@ func (f *Feed[K, PK]) Run(ctx context.Context) error {
 
 		// drop the rows of a transaction that was interrupted. They will be read again.
 		blh.events = nil
+
+		if blh.pos.binlog.Name == "" {
+			if err := f.runBackfill(ctx, &bf, blh); err != nil {
+				// shutting down
+				if ctx.Err() != nil {
+					return nil
+				}
+				return faults.Errorf("forwarding the stored events: %w", err)
+			}
+			bf = backfill{}
+		}
 
 		c, err := f.newCanal()
 		if err != nil {
@@ -161,18 +189,14 @@ func (f *Feed[K, PK]) Run(ctx context.Context) error {
 		current = c
 		mu.Unlock()
 
-		if pos.Name == "" {
-			f.logger.Info("Starting feeding from the beginning")
-			err = c.Run()
-		} else {
-			f.logger.Info("Starting feeding", "from", pos)
-			err = c.RunFrom(pos)
-		}
+		from := blh.pos.binlog
+		f.logger.Info("Starting feeding", "from", from)
+		err = c.RunFrom(from)
 
 		// The position only moves at the end of a transaction, after its events were delivered.
-		// It also covers the transactions without events for this feed, that the resume token knows nothing about.
-		if synced := c.SyncedPosition(); synced.Name != "" && synced.Compare(pos) > 0 {
-			pos = synced
+		// It also covers the transactions without events for this feed.
+		if synced := c.SyncedPosition(); synced.Name != "" && synced.Compare(blh.pos.binlog) > 0 {
+			blh.pos.binlog = synced
 		}
 
 		mu.Lock()
@@ -185,6 +209,17 @@ func (f *Feed[K, PK]) Run(ctx context.Context) error {
 		// shutting down
 		if ctx.Err() != nil {
 			return nil
+		}
+		if isBinlogReadError(err) {
+			// There are other reasons for this error, that forwarding the stored events would not fix.
+			found, er := f.hasBinlogPosition(ctx, blh.pos.binlog)
+			if er != nil {
+				return faults.Errorf("checking if the server has the binlog position %s: %w", blh.pos.binlog, errors.Join(er, err))
+			}
+			if !found {
+				f.logger.Warn("The server no longer has the binlog position. The stored events will be forwarded", "position", blh.pos.binlog, "error", err)
+				blh.pos.binlog = mysql.Position{}
+			}
 		}
 		if err != nil {
 			return faults.Wrap(err)
@@ -220,41 +255,19 @@ func (f *Feed[K, PK]) newCanal() (*canal.Canal, error) {
 	return c, faults.Wrap(err)
 }
 
-func parse(lastResumeToken string) (mysql.Position, error) {
-	if lastResumeToken == "" {
-		return mysql.Position{}, nil
-	}
-
-	s := strings.Split(lastResumeToken, resumeTokenSep)
-	if len(s) != 2 {
-		return mysql.Position{}, faults.Errorf("invalid resume token '%s': expecting <binlog file>%s<position>", lastResumeToken, resumeTokenSep)
-	}
-	pos, err := strconv.ParseUint(s[1], 10, 32)
-	if err != nil {
-		return mysql.Position{}, faults.Errorf("unable to parse '%s' as uint32: %w", s[1], err)
-	}
-	return mysql.Position{
-		Name: s[0],
-		Pos:  uint32(pos),
-	}, nil
-}
-
-func format(xid mysql.Position) []byte {
-	if xid.Name == "" {
-		return []byte{}
-	}
-	return []byte(xid.Name + resumeTokenSep + strconv.FormatInt(int64(xid.Pos), 10))
-}
-
 type binlogHandler[K eventsourcing.ID, PK eventsourcing.IDPt[K]] struct {
 	canal.DummyEventHandler // Dummy handler from external lib
 	logger                  *slog.Logger
 	events                  []*eventsourcing.Event[K]
 	sinker                  sink.Sinker[K]
-	lastResumeToken         []byte
-	backoff                 *backoff.ExponentialBackOff
-	eventsTable             string
-	filter                  *store.Filter
+	// pos is the position of the last transaction that was completely forwarded
+	pos     position
+	backoff *backoff.ExponentialBackOff
+	filter  *store.Filter
+	// forwarded has the stored events, newer than forwardedAfter, that were forwarded by the backfill.
+	// They are skipped if they are also in the binlog.
+	forwarded      map[eventid.EventID]struct{}
+	forwardedAfter eventid.EventID
 }
 
 func (h *binlogHandler[K, PK]) OnRow(e *canal.RowsEvent) (err error) {
@@ -435,23 +448,37 @@ func (h *binlogHandler[K, PK]) OnPosSynced(header *replication.EventHeader, _ my
 	return nil
 }
 
-func (h *binlogHandler[K, PK]) OnXID(header *replication.EventHeader, xid mysql.Position) error {
-	if len(h.events) == 0 {
-		return nil
-	}
-
-	for k, event := range h.events {
-		if k == len(h.events)-1 {
-			// we update the resume token on the last event of the transaction
-			h.lastResumeToken = format(xid)
+func (h *binlogHandler[K, PK]) OnXID(_ *replication.EventHeader, xid mysql.Position) error {
+	events := make([]*eventsourcing.Event[K], 0, len(h.events))
+	for _, event := range h.events {
+		if _, ok := h.forwarded[event.ID]; ok {
+			// it is only once in the binlog
+			delete(h.forwarded, event.ID)
+			continue
 		}
-		err := h.sinker.Sink(context.Background(), event, sink.Meta{ResumeToken: h.lastResumeToken})
+		events = append(events, event)
+	}
+	h.events = nil
+
+	next := position{binlog: xid, eventID: h.pos.eventID}
+	for _, event := range events {
+		next.advance(event.ID)
+	}
+	for k, event := range events {
+		// only the last event of the transaction moves the resume position
+		token := h.pos
+		if k == len(events)-1 {
+			token = next
+		}
+		err := h.sinker.Sink(context.Background(), event, sink.Meta{ResumeToken: token.token()})
 		if err != nil {
 			return faults.Wrap(backoff.Permanent(err))
 		}
 	}
+	h.pos = next
 
-	h.backoff.Reset()
-	h.events = nil
+	if len(events) > 0 {
+		h.backoff.Reset()
+	}
 	return nil
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/quintans/eventsourcing"
+	"github.com/quintans/eventsourcing/encoding"
 	"github.com/quintans/eventsourcing/store/mysql"
 	"github.com/quintans/eventsourcing/test"
 	"github.com/quintans/eventsourcing/util/ids"
@@ -22,6 +23,10 @@ func TestFeedReadsRowsFromBeforeAColumnWasAdded(t *testing.T) {
 	require.NoError(t, err)
 	es, err := eventsourcing.NewEventStore[*test.Account](repository, test.NewJSONCodec())
 	require.NoError(t, err)
+	// the feed reads the events from the binlog, instead of from the table
+	db := connect(t, dbConfig)
+	defer db.Close()
+	start := binlogEnd(t, db)
 	acc, err := test.NewAccount("Paulo", 100)
 	require.NoError(t, err)
 	require.NoError(t, es.Create(t.Context(), acc))
@@ -40,6 +45,7 @@ func TestFeedReadsRowsFromBeforeAColumnWasAdded(t *testing.T) {
 	require.NoError(t, es.Create(withTenant(t.Context(), "acme"), acc))
 
 	f := feedFixture{data: test.NewMockSinkData[ids.AggID](), feedErr: make(chan error, 1)}
+	f.data.SetLastResumes(map[uint32]encoding.Base64{1: start})
 	feed, err := mysql.NewFeed[ids.AggID](
 		slog.New(slog.DiscardHandler),
 		mysql.DBConfig{
