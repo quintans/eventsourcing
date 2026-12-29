@@ -521,6 +521,8 @@ defer remote.Close()
 projector := projection.Project(logger, nil, remote, sub, proj, kvStore, 1)
 ```
 
+The events are streamed in messages of about 1 MB. `projection.WithGrpcTimeout` (default: 10 seconds) is how long the client waits for each message, including the query for the first one. Clients and servers of older releases, which use a single response, are still supported.
+
 The connection is not encrypted unless transport credentials are given with `projection.WithGrpcDialOptions` and to the server.
 
 To regenerate the gRPC code:
@@ -873,7 +875,7 @@ Breaking changes in the latest revision:
 - **A projection that fails to start keeps trying**, instead of stopping, when the event store, the message bus or the key-value store fail.
 - **A running projection catches up again if the message bus removes messages before they are consumed**, instead of silently skipping them. It starts 1 minute before its last saved progress. A projection has none until a few minutes after the upgrade, and until then it starts where its last catchup ended. While instances of an older release are still running, they can hide it by consuming the messages that are left.
 - **A Kafka consumer that is running keeps trying after an error of the consumer group**, instead of stopping until the service is restarted.
-- **The last minute of a replay is read with a single query.** With many events per second, reduce `CatchUpOptions.StartOffset` to use less memory. Through gRPC, it has to fit in one response: `NewGrpcRepository` no longer limits its size to 4 MB, but its timeout may have to be raised.
+- **The last minute of a replay is read with a single query.** With many events per second, reduce `CatchUpOptions.StartOffset` to use less memory. Through gRPC, the events come in several messages and the timeout is for each one. If the server is of an older release, they come in one, and the timeout may have to be raised.
 - `jsoncodec` no longer changes the global jsoniter configuration.
 - **The PostgreSQL feed forwards the stored events when its replication slot is missing**, including all the existing events on its first run. It needs PostgreSQL 12 or later and select permission on the events table. Its resume tokens now include an event ID. Tokens saved by older releases are accepted, but if the slot is missing all the events are forwarded again. An older release cannot read the new tokens.
 - **The MySQL feed forwards the stored events when the server does not have its position in the binlog**, including all the existing events on its first run, instead of skipping the ones that are no longer in the binlog, or failing. Its user needs select permission on the events table and `REPLICATION CLIENT`. Its resume tokens now include an event ID. Tokens saved by older releases are accepted, but if their position is lost all the events are forwarded again. An older release cannot read the new tokens.
