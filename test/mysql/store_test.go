@@ -71,6 +71,9 @@ func connect(t *testing.T, dbConfig DBConfig) *sqlx.DB {
 var dbConfig DBConfig
 
 func TestMain(m *testing.M) {
+	// different from the time zone of the server, which must not matter
+	time.Local = time.FixedZone("test", 5*60*60)
+
 	dbConfig = Setup()
 
 	// run the tests
