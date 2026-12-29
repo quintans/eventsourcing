@@ -93,3 +93,24 @@ func TestGrpcServerRejectsInvalidEventIDs(t *testing.T) {
 	_, err = server.GetEvents(t.Context(), &pb.GetEventsRequest{UntilEventId: "bad"})
 	require.Error(t, err)
 }
+
+// The last part of a replay has no limit, so it can be larger than the default limit of gRPC.
+func TestGrpcRepositoryReceivesLargeResponses(t *testing.T) {
+	repo := &fakeEventsRepository{}
+	for range 6 {
+		repo.events = append(repo.events, &eventsourcing.Event[ids.AggID]{
+			ID: eventid.New(), AggregateID: ids.New(), Kind: "MoneyDeposited", Body: make([]byte, 1<<20),
+		})
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go func() { _ = ServeGrpc(t.Context(), lis, repo) }()
+
+	client, err := NewGrpcRepository[ids.AggID](lis.Addr().String())
+	require.NoError(t, err)
+	defer client.Close()
+
+	events, err := client.GetEvents(t.Context(), eventid.Zero, eventid.Max, 0, store.Filter{})
+	require.NoError(t, err)
+	require.Len(t, events, len(repo.events))
+}

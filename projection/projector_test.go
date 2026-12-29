@@ -330,8 +330,15 @@ func TestProjectAsksTheMessageBusIfItCanResume(t *testing.T) {
 			t.Cleanup(func() { projector.Stop(context.Background()) })
 
 			if !tc.started {
-				require.Eventually(t, func() bool { return !projector.IsRunning() }, 5*time.Second, 10*time.Millisecond)
+				// it keeps asking
+				time.Sleep(300 * time.Millisecond)
+				require.True(t, projector.IsRunning())
 				require.Zero(t, repo.calls())
+				select {
+				case <-consumer.started:
+					require.Fail(t, "the consumer must not start")
+				default:
+				}
 				return
 			}
 			consumer.waitStarted(t)

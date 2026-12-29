@@ -584,14 +584,22 @@ For a non-idempotent update such as incrementing a balance, implement `applyOnce
 #### Replay
 
 **Replay Process:**
-1. Consume events from the event store until X ago (`CatchUpOptions.StartOffset`, default: 1 minute)
-2. Save the last consumed event ID as it goes
-3. Start consuming the event bus from 2×X ago
+1. Save the current position of the event bus, or the one from X ago (`CatchUpOptions.StartOffset`, default: 1 minute) if it comes first
+2. Consume all the events from the event store, saving the last consumed event ID as it goes. The ones from the last X are read at once
+3. Start consuming the event bus from the saved position
 4. On restart, continue from the last position in the event bus. If the event bus may no longer have all the events after it, replay from the event store again, starting where the last catchup ended
+
+An event is published after it is committed, so what the replay does not see is after the saved position. It does not depend on the clocks, nor on how long the transactions take. The [design](docs/design/replay-to-live.md) has the details.
+
+- **Everything published during a replay is delivered again after it.** After a replay of 2 hours, it is 2 hours of events.
+- An interrupted replay continues exactly after its last saved event, and keeps the first position of the event bus.
+- **The event bus should keep the messages for longer than a replay takes.** If it removes messages after the saved position, a warning is logged and the replay continues X before its last saved event, with a new position. An event is missed if its transaction took longer than that.
+- The events must be read from the primary database. A replica that is behind can miss events that were already published.
+- If the event store, the event bus or the key-value store fail, the projection keeps trying, continuing from its last saved event.
 
 With Kafka, the position is the committed offset of the consumer group. With NATS, it is a durable consumer for each partition, that is kept when the projection stops. Delete it if the projection is retired. If the stream removes old messages, a projection that has no acknowledged message left in the stream is replayed, since NATS does not tell if it missed any.
 
-A custom `projection.Consumer` can implement `projection.Resumer` to do the same. Without it, a restart replays if the last catchup is older than the catchup window (`CatchUpOptions.CatchUpWindow`, default: 3 days).
+A custom `projection.Consumer` can implement `projection.Resumer` and `projection.Positioner` to do the same. Without the first, a restart replays if the last catchup is older than the catchup window (`CatchUpOptions.CatchUpWindow`, default: 3 days). Without the second, the replay stops X ago and the event bus is consumed from 2×X ago, which can miss events if the clocks differ or a transaction takes too long.
 
 The overlap between the two sources is the reason a projection must be idempotent.
 
@@ -624,7 +632,7 @@ Global monotonic events are impossible without a single-node writer (creating a 
 	Consider two concurrent transactions relying on database sequence. One acquires the ID 100 and the other the ID 101. If the one with ID 101 is faster to finish the transaction, it will show up first in a query than the one with ID 100. The same applies to time based IDs.
 	If we have a polling process that relies on this number to determine from where to start polling, it could miss the last added record, and this could lead to events not being tracked. Luckily this can be addressed by using the outbox pattern.
 
-**Solution**: When replaying events, start from a sufficiently large time offset (typically 1 minute) before the last recorded event to account for clock skews and ordering issues.
+**Solution**: Save the position of the event bus before replaying the events, and consume from there after it. What was not available during the replay is published after that position. See [Replay](#replay).
 
 ### Event IDs
 
@@ -844,6 +852,9 @@ Breaking changes in the latest revision:
 - **`MigrateConsistentProjection` saves the no-op events with the discriminators of the aggregate.** Without them, an aggregate loaded by its tenant could not be updated after the migration. It also refuses a table with discriminators that were not declared. See [below](#repairing-the-no-op-events-without-discriminators) to repair the ones saved by an older release.
 - **An error of a projection handler during the replay no longer stops the projection.** The event is tried again until it succeeds, as it already was after the replay.
 - **A Kafka partition without a valid offset is consumed from its oldest message**, instead of the newest. With `NewSubscriberWithClient`, set `Consumer.Offsets.Initial` to `sarama.OffsetOldest` in the client.
+- **A projection receives again everything that was published during its replay**, instead of only the last 2 minutes. In return, it no longer misses events because of different clocks, long transactions or an interrupted replay. A projection that overwrites its state without checking the event ID or the version shows old values until it catches up. See [Replay](#replay).
+- **A projection that fails to start keeps trying**, instead of stopping, when the event store, the message bus or the key-value store fail.
+- **The last minute of a replay is read with a single query.** With many events per second, reduce `CatchUpOptions.StartOffset` to use less memory. Through gRPC, it has to fit in one response: `NewGrpcRepository` no longer limits its size to 4 MB, but its timeout may have to be raised.
 - `jsoncodec` no longer changes the global jsoniter configuration.
 - **The PostgreSQL feed forwards the stored events when its replication slot is missing**, including all the existing events on its first run. It needs PostgreSQL 12 or later and select permission on the events table. Its resume tokens now include an event ID. Tokens saved by older releases are accepted, but if the slot is missing all the events are forwarded again. An older release cannot read the new tokens.
 

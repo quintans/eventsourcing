@@ -1,6 +1,6 @@
 # From the replay to the message bus without losing events
 
-Status: step 1 of the [plan](#plan) is implemented. The rest is a proposal.
+Status: steps 1 and 2 of the [plan](#plan) are implemented. Step 3 is a proposal.
 
 ## Summary
 
@@ -10,7 +10,7 @@ The proposal is to record the position of the message bus **before** reading the
 
 The cost is more repeated events after a long replay. See [Trade-offs](#trade-offs).
 
-## How it works today
+## How it worked before
 
 1. Replay the events with an ID up to 1 minute ago (`StartOffset`).
 2. Consume the messages published since 2 minutes ago, counting from the start of the replay.
@@ -38,7 +38,7 @@ All of these were reproduced: 1 to 4 with the code of the projections and a simu
 
 6 and 7 have the same cause: the default of the Kafka client for a missing or invalid offset is the newest message.
 
-Step 1 of the plan fixed 4 and 7. In 6, only the messages that the bus already removed are lost.
+Step 1 of the plan fixed 4 and 7, and step 2 fixed 1, 2, 3 and 5. In 6, only the messages that the bus already removed are lost.
 
 ## Proposal
 
@@ -95,6 +95,7 @@ Progress is saved only while reading the pages. If the last part is interrupted,
 
 ### Failures
 
+- **Event store, bus or resume store, before the switch:** try again, with a growing interval, continuing from the saved progress.
 - **Handler, during the replay:** retry the same event, with a growing interval, until it succeeds or the projection is stopped. It is what happens after the switch.
 - **Messages lost after the switch:** the subscriber stops with an error, instead of skipping them, and the projection starts another catchup.
 - **Another instance is replaying:** the lock of the catchup is kept until the bus accepts the position, as today.
@@ -109,6 +110,9 @@ type Positioner interface {
 	// Position returns the end of the message bus, or where it was before the overlap, whichever comes first.
 	// Its format is private to the consumer.
 	Position(ctx context.Context, overlap time.Duration) (string, error)
+	// CheckPosition returns ErrPositionExpired if the message bus no longer has all the messages after the position.
+	// It is called before an interrupted replay continues.
+	CheckPosition(ctx context.Context, position string) error
 }
 
 // WithStartPosition makes StartConsumer start from a recorded position.
@@ -125,7 +129,7 @@ var ErrPositionExpired = errors.New("the message bus no longer has the position"
 
 | | Kafka | NATS |
 | --- | --- | --- |
-| Position | Next offset of each partition | Last sequence of each stream, and when the stream was created |
+| Position | Next offset of each partition | Next sequence of each stream, and when the stream was created |
 | Overlap | Offset by timestamp | Sequence by time, read from a temporary consumer |
 | Start | Commit the offsets when the group starts, as today | Replace the durable consumer, starting at the next sequence |
 | Expired | The oldest offset is after it, or the end is before it | The first sequence is after it, or the stream was created again |
@@ -137,7 +141,7 @@ The position is saved in the same `KVStore` as the resume tokens, under `<projec
 
 - A projection that finished its catchup is not affected.
 - One that was interrupted has no position. It records one and continues 1 minute before its last saved event.
-- The gRPC repository has to receive the last part of the replay in one message. The limits, by default 4 MB and 10 seconds, may have to be raised, or the call changed to a stream.
+- The gRPC repository has to receive the last part of the replay in one message. The client no longer limits the size to 4 MB, but the timeout, by default 10 seconds, may have to be raised, or the call changed to a stream.
 
 ## Trade-offs
 
@@ -159,7 +163,7 @@ The position is saved in the same `KVStore` as the resume tokens, under `<projec
 Each step is a pull request that is useful without the next ones.
 
 1. **Fixes that do not need the design** (done). Retry the handler during a replay (4). Use the oldest message when Kafka has no valid offset, which fixes 7 and avoids the worst of 6.
-2. **The handoff**, in the projector, Kafka and NATS (1, 2, 3 and 5).
+2. **The handoff**, in the projector, Kafka and NATS (1, 2, 3 and 5) (done). It also keeps trying when the event store, the bus or the resume store fail, instead of stopping the projection.
 3. **Recovering from messages lost after the switch** (6).
 
 ### Tests
@@ -167,7 +171,7 @@ Each step is a pull request that is useful without the next ones.
 - Each situation of the table, as a test that fails before the change.
 - A simulation with the in-memory store and a simulated bus: random commit delays, clocks, interruptions and retention. Every event must be handled, and in the first delivery of each one, the versions of an aggregate must be in order. Orders that depend on an expired position or on a transaction longer than the margin are left out.
 - A replay that is interrupted continues exactly from its progress. If the position expired, it continues 1 minute before.
-- A replay with constant writes, interrupted in the middle, with each database and with Kafka and NATS.
+- A replay with constant writes, interrupted in the middle, with Kafka and NATS, reading from MySQL.
 
 ## Decisions
 

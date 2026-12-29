@@ -2,10 +2,12 @@ package kafka
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -73,6 +75,7 @@ func WithMsgCodec[K eventsourcing.ID](codec sink.Codec[K]) SubOption[K] {
 var (
 	_ projection.Consumer[*ulid.ULID] = (*Subscriber[*ulid.ULID])(nil)
 	_ projection.Resumer              = (*Subscriber[*ulid.ULID])(nil)
+	_ projection.Positioner           = (*Subscriber[*ulid.ULID])(nil)
 )
 
 type Subscriber[K eventsourcing.ID] struct {
@@ -190,7 +193,7 @@ func (s *Subscriber[K]) positions(ctx context.Context, startTime time.Time) (map
 		if err != nil {
 			return nil, faults.Wrap(err)
 		}
-		if seq < 0 {
+		if seq < 0 || seq > end {
 			// There are no messages since the start time. Without a valid offset nothing would be committed,
 			// and the messages arriving while the projection is stopped would be missed.
 			seq = end
@@ -199,6 +202,58 @@ func (s *Subscriber[K]) positions(ctx context.Context, startTime time.Time) (map
 	}
 
 	return bms, nil
+}
+
+// Position returns, as JSON, the offset of the next message of each partition. See [projection.Positioner].
+func (s *Subscriber[K]) Position(ctx context.Context, overlap time.Duration) (string, error) {
+	// it already is the end if there are no messages since then
+	offsets, err := s.positions(ctx, time.Now().Add(-overlap))
+	if err != nil {
+		return "", faults.Errorf("getting the position of topic '%s': %w", s.topic, err)
+	}
+	b, err := json.Marshal(offsets, json.Deterministic(true))
+	return string(b), faults.Wrap(err)
+}
+
+// CheckPosition reports whether the topic still has all the messages after the position. See [projection.Positioner].
+func (s *Subscriber[K]) CheckPosition(ctx context.Context, position string) error {
+	_, err := s.parsePosition(ctx, position)
+	return err
+}
+
+// parsePosition returns the offset of every partition, or ErrPositionExpired if the topic no longer has them.
+func (s *Subscriber[K]) parsePosition(ctx context.Context, position string) (map[int32]int64, error) {
+	offsets := map[int32]int64{}
+	if err := json.Unmarshal([]byte(position), &offsets); err != nil {
+		return nil, faults.Errorf("position '%s' is not of Kafka: %w: %w", position, projection.ErrPositionExpired, err)
+	}
+	for p := range offsets {
+		if !slices.Contains(s.partitions, p) {
+			return nil, faults.Errorf("topic '%s' has no partition %d: %w", s.topic, p, projection.ErrPositionExpired)
+		}
+	}
+	for _, p := range s.partitions {
+		oldest, err := s.getOffset(ctx, p, sarama.OffsetOldest)
+		if err != nil {
+			return nil, faults.Errorf("getting oldest offset of partition %d: %w", p, err)
+		}
+		newest, err := s.getOffset(ctx, p, sarama.OffsetNewest)
+		if err != nil {
+			return nil, faults.Errorf("getting newest offset of partition %d: %w", p, err)
+		}
+		offset, ok := offsets[p]
+		if !ok {
+			// added to the topic after the position was recorded
+			offsets[p] = oldest
+			continue
+		}
+		// after the end means that the topic was recreated
+		if offset < oldest || offset > newest {
+			return nil, faults.Errorf("offset %d of topic '%s' partition %d is not between %d and %d: %w",
+				offset, s.topic, p, oldest, newest, projection.ErrPositionExpired)
+		}
+	}
+	return offsets, nil
 }
 
 // CanResume reports whether every partition has a committed offset for the projection
@@ -261,7 +316,14 @@ func (s *Subscriber[K]) StartConsumer(ctx context.Context, startTime *time.Time,
 	)
 
 	var subPos map[int32]int64
-	if startTime != nil {
+	switch {
+	case opts.StartPosition != "":
+		var err error
+		subPos, err = s.parsePosition(ctx, opts.StartPosition)
+		if err != nil {
+			return faults.Errorf("starting consumer group '%s': %w", gID, err)
+		}
+	case startTime != nil:
 		var err error
 		subPos, err = s.positions(ctx, *startTime)
 		if err != nil {

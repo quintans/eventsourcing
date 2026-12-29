@@ -2,6 +2,7 @@ package projection
 
 import (
 	"context"
+	"math"
 	"time"
 
 	"github.com/oklog/ulid/v2"
@@ -53,7 +54,11 @@ func NewGrpcRepository[K eventsourcing.ID, PK eventsourcing.IDPt[K]](address str
 	opts := grpcOptions{
 		timeout: defaultGrpcTimeout,
 		// can be overridden by the dial options
-		dialOptions: []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())},
+		dialOptions: []grpc.DialOption{
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			// the last part of a replay is not split in pages. The default is 4 MB
+			grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(math.MaxInt32)),
+		},
 	}
 	for _, o := range options {
 		o(&opts)

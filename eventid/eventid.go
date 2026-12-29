@@ -1,10 +1,10 @@
 package eventid
 
 import (
+	"crypto/rand"
 	"database/sql/driver"
 	"encoding/json/v2"
 	"errors"
-	"math/rand"
 	"time"
 
 	"github.com/quintans/faults"
@@ -21,13 +21,22 @@ var (
 	Zero                 EventID
 )
 
+// Max is later than any other ID.
+var Max = func() EventID {
+	var e EventID
+	for i := range e.u {
+		e.u[i] = 0xFF
+	}
+	return e
+}()
+
 type EventID struct {
 	u ulid.ULID
 }
 
+// entropyFactory does not use the clock as a seed, because IDs generated at the same time would be equal.
 func entropyFactory() *ulid.MonotonicEntropy {
-	entropy := rand.New(rand.NewSource(time.Now().UnixNano()))
-	return ulid.Monotonic(entropy, 0)
+	return ulid.Monotonic(rand.Reader, 0)
 }
 
 func New() EventID {
@@ -162,10 +171,9 @@ type Generator struct {
 
 func NewGeneratorNow() *Generator {
 	now := time.Now()
-	entropy := rand.New(rand.NewSource(now.UnixNano()))
 	return &Generator{
 		// beware that entropy isn't safe for concurrent use.
-		entropy: ulid.Monotonic(entropy, 0),
+		entropy: entropyFactory(),
 		after:   now,
 	}
 }
@@ -173,10 +181,9 @@ func NewGeneratorNow() *Generator {
 // NewGenerator generates EventIDs with time.Now().
 // If due to clock skews, time.Now() <= t + 1ms, then the time used will be t + 1ms.
 func NewGenerator(t time.Time) *Generator {
-	entropy := rand.New(rand.NewSource(time.Now().UnixNano()))
 	return &Generator{
 		// beware that entropy isn't safe for concurrent use.
-		entropy: ulid.Monotonic(entropy, 0),
+		entropy: entropyFactory(),
 		after:   t.Add(time.Millisecond),
 	}
 }
