@@ -43,7 +43,7 @@ go get github.com/quintans/eventsourcing
 * **Reactive Streaming**: Real-time database change propagation to message buses
 * **Outbox Pattern**: Reliable event publishing with polling mechanism
 * **Transaction Hooks**: Custom logic execution during event persistence
-* **Projections**: Read model generation and management
+* **Projections**: Read model generation and management, with an [example](./examples/rebuild/README.md) of a rebuild without downtime
 * **Event Replay**: Historical event processing from any point in time
 * **Message Bus Partitioning**: Load distribution for non-key-partitioned systems
 * **Event Migration & Upcasting**: Schema evolution support
@@ -591,6 +591,8 @@ Boot Partitioned Projection
 - Switch to the event bus and start consuming from the last event position (Live).
 
 The projector periodically saves a resume token for each catchup split in the supplied key-value store. After an interruption, replay starts at the earliest saved position across all splits. A split without a token requires replay from the beginning. Once all splits are marked done, a restart resumes live consumption directly, however long ago the catchup was, as long as the message bus still has all the messages after the last position of the projection. If it does not, the projection catches up again.
+
+The projector does not know when the readers can use the new projection. The example in [examples/rebuild](./examples/rebuild/README.md) runs both, checks that the new one has everything that the old one has, and switches the readers in a single step.
 
 #### Idempotency
 
