@@ -152,9 +152,13 @@ func TestMigrateConsistentProjection(t *testing.T) {
 	waitMigrated(t, db, proj)
 
 	// every aggregate was flushed with its state, under the lock, which was released in the end
+	// the lock is released after the projection is marked as migrated
+	require.Eventually(t, func() bool {
+		locked, _ := lock.state()
+		return !locked
+	}, 10*time.Second, 10*time.Millisecond, "the lock was not released")
 	require.Equal(t, want, proj.flushed)
-	locked, locks := lock.state()
-	require.False(t, locked)
+	_, locks := lock.state()
 	require.Equal(t, 1, locks)
 
 	// each aggregate got a marker event, which blocks a concurrent change made from an older version
