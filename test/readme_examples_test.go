@@ -138,7 +138,9 @@ func Example_outbox() {
 	// Several pollers can share an outbox. Each one takes only the events selected by its options.
 	p := poller.New(logger, outbox,
 		poller.WithAggregateKinds[ids.AggID](test.KindAccount),
+		// the interval doubles while the outbox is empty, and is reset when there are events
 		poller.WithPollInterval[ids.AggID](200*time.Millisecond),
+		poller.WithMaxPollInterval[ids.AggID](2*time.Second),
 	)
 	forwarder := worker.EventForwarder(logger, "accounts-poller", nil, func(ctx context.Context) error {
 		return p.Feed(ctx, sinker)

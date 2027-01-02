@@ -358,13 +358,17 @@ defer sinker.Close()
 // Several pollers can share an outbox. Each one takes only the events selected by its options.
 p := poller.New(logger, outbox,
 	poller.WithAggregateKinds[ids.AggID](test.KindAccount),
+	// the interval doubles while the outbox is empty, and is reset when there are events
 	poller.WithPollInterval[ids.AggID](200*time.Millisecond),
+	poller.WithMaxPollInterval[ids.AggID](2*time.Second),
 )
 forwarder := worker.EventForwarder(logger, "accounts-poller", nil, func(ctx context.Context) error {
 	return p.Feed(ctx, sinker)
 })
 worker.RunSingleBalancer(ctx, logger, forwarder, 5*time.Second)
 ```
+
+The polling frequency adapts to the load. While there are events, the outbox is polled at the poll interval (200ms by default). Every time it is found empty the interval doubles, up to the maximum (2s by default), which is the longest that an event can wait to be noticed after a quiet period. For a fixed interval, set both to the same value.
 
 ### Splits
 
@@ -709,8 +713,8 @@ Several pollers can share one outbox. Each one takes only the events selected by
 - Works with all databases
 
 **Disadvantages:**
-- Network overhead with infrequent updates
-- Polling inefficiency
+- Network overhead with infrequent updates, reduced by polling less often while the outbox is empty
+- Higher latency for the first event after a quiet period
 
 ## Performance Optimization
 
@@ -860,6 +864,7 @@ Breaking changes in the latest revision:
 - **Migrated events are saved under the target aggregate kind**, not the original one. A migration handler that returns events of the kinds being migrated now gets an error.
 - **A discriminator key must be declared** with `WithDiscriminatorKeys` to be saved or filtered on, including by a poller.
 - **Poller filters are applied.** `poller.Repository.PendingEvents` takes a `store.Filter`. The MongoDB outbox stores the fields it filters on, so drain the outbox before upgrading if pollers use filters.
+- **The poller polls less often while the outbox is empty**, up to every 2 seconds by default, instead of always at the poll interval. For a fixed interval, set `poller.WithMaxPollInterval` to the poll interval.
 - `KVStore.Get` returns `store.ErrResumeTokenNotFound` for a missing key in every database.
 - `projection.NewGrpcRepository` returns `(*GrpcRepository, error)` and has a `Close`.
 - `projection.PartitionedWorkers` lost its unused `splitIds` parameter.
