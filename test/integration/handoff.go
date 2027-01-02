@@ -80,6 +80,8 @@ func Positions(
 	// the overlap has the second but not the first
 	require.Equal(t, afterFirst, position(time.Second))
 	publish("e3")
+	// Kafka finds a position by time, in milliseconds. In the same one, it would be before the message and not after it
+	time.Sleep(10 * time.Millisecond)
 	end := position(0)
 
 	consume("first", empty, "e1", "e2", "e3")
