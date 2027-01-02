@@ -63,6 +63,10 @@ type WorkBalancer struct {
 
 	mu   sync.Mutex
 	done chan struct{}
+	// cancel prevents new rounds
+	cancel context.CancelFunc
+	// round is held while a round is running, so that nothing is started after Stop
+	round sync.Mutex
 }
 
 func NewWorkBalancer(logger *slog.Logger, name string, ledger Ledger, workers []Worker, options ...MultiBalancerOption) *WorkBalancer {
@@ -110,12 +114,14 @@ func (b *WorkBalancer) Start(ctx context.Context) <-chan struct{} {
 
 	done := make(chan struct{})
 	b.done = done
+	roundCtx, cancel := context.WithCancel(ctx)
+	b.cancel = cancel
 	go func() {
 		ticker := time.NewTicker(b.heartbeat)
 		defer ticker.Stop()
 		for {
-			err := b.run(ctx, ticker)
-			if err != nil {
+			err := b.runRound(ctx, roundCtx, ticker)
+			if err != nil && roundCtx.Err() == nil {
 				b.logger.Warn("Error while balancing partitions", log.Err(err))
 			}
 			select {
@@ -133,12 +139,18 @@ func (b *WorkBalancer) Start(ctx context.Context) <-chan struct{} {
 	return done
 }
 
+// Stop stops the workers and removes this instance from the ledger.
+// It waits for a round that is in progress. Nothing is started or registered after it returns.
 func (b *WorkBalancer) Stop(ctx context.Context) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.done == nil {
 		return
 	}
+
+	b.cancel()
+	b.round.Lock()
+	defer b.round.Unlock()
 
 	for _, w := range b.workers {
 		w.Stop(ctx)
@@ -153,10 +165,22 @@ func (b *WorkBalancer) Stop(ctx context.Context) {
 	b.done = nil
 }
 
-func (b *WorkBalancer) run(ctx context.Context, ticker *time.Ticker) error {
-	peers, err := b.ledger.Peers(ctx)
+// runRound balances the workers, unless the balancer was stopped.
+// The workers outlive the round, so they are started with ctx. roundCtx is canceled by Stop.
+func (b *WorkBalancer) runRound(ctx, roundCtx context.Context, ticker *time.Ticker) error {
+	b.round.Lock()
+	defer b.round.Unlock()
+
+	if roundCtx.Err() != nil {
+		return nil
+	}
+	peers, err := b.ledger.Peers(roundCtx)
 	if err != nil {
 		return err
+	}
+	// stopped in the meantime
+	if roundCtx.Err() != nil {
+		return nil
 	}
 	balancedWorkers := b.filterBalancedWorkers()
 	peers = filterPeerWorkers(peers, balancedWorkers)
@@ -338,6 +362,10 @@ type SingleBalancer struct {
 
 	mu   sync.Mutex
 	done chan struct{}
+	// cancel prevents new rounds
+	cancel context.CancelFunc
+	// round is held while a round is running, so that nothing is started after Stop
+	round sync.Mutex
 }
 
 func RunSingleBalancer(ctx context.Context, logger *slog.Logger, worker Worker, heartbeat time.Duration) *SingleBalancer {
@@ -378,12 +406,14 @@ func (b *SingleBalancer) Start(ctx context.Context) <-chan struct{} {
 
 	done := make(chan struct{})
 	b.done = done
+	roundCtx, cancel := context.WithCancel(ctx)
+	b.cancel = cancel
 	go func() {
 		ticker := time.NewTicker(b.heartbeat)
 		defer ticker.Stop()
 		for {
-			_, err := b.worker.Start(ctx)
-			if err != nil {
+			err := b.runRound(ctx, roundCtx)
+			if err != nil && roundCtx.Err() == nil {
 				b.logger.Error("Failed to start worker", log.Err(err))
 			}
 
@@ -402,6 +432,7 @@ func (b *SingleBalancer) Start(ctx context.Context) <-chan struct{} {
 	return done
 }
 
+// Stop stops the worker. It waits for a start that is in progress. The worker is not started after it returns.
 func (b *SingleBalancer) Stop(ctx context.Context) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -409,8 +440,25 @@ func (b *SingleBalancer) Stop(ctx context.Context) {
 		return
 	}
 
+	b.cancel()
+	b.round.Lock()
+	defer b.round.Unlock()
+
 	b.worker.Stop(ctx)
 
 	close(b.done)
 	b.done = nil
+}
+
+// runRound starts the worker if it is not running, unless the balancer was stopped.
+// The worker outlives the round, so it is started with ctx. roundCtx is canceled by Stop.
+func (b *SingleBalancer) runRound(ctx, roundCtx context.Context) error {
+	b.round.Lock()
+	defer b.round.Unlock()
+
+	if roundCtx.Err() != nil {
+		return nil
+	}
+	_, err := b.worker.Start(ctx)
+	return err
 }
