@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -26,10 +27,11 @@ type outbox struct {
 	mu      sync.Mutex
 	pending []*eventsourcing.Event[ids.AggID]
 	// failures is the number of calls to PendingEvents that fail
-	failures int
-	calls    int
-	limits   []int
-	filters  []store.Filter
+	failures  int
+	calls     int
+	callTimes []time.Time
+	limits    []int
+	filters   []store.Filter
 }
 
 func (o *outbox) PendingEvents(_ context.Context, batchSize int, filter store.Filter) ([]*eventsourcing.Event[ids.AggID], error) {
@@ -37,6 +39,7 @@ func (o *outbox) PendingEvents(_ context.Context, batchSize int, filter store.Fi
 	defer o.mu.Unlock()
 
 	o.calls++
+	o.callTimes = append(o.callTimes, time.Now())
 	o.limits = append(o.limits, batchSize)
 	o.filters = append(o.filters, filter)
 	if o.failures > 0 {
@@ -212,4 +215,86 @@ func TestPollerBacksOffOnFailureAndRecovers(t *testing.T) {
 
 	cancel()
 	require.NoError(t, <-done)
+}
+
+// The outbox is polled less and less while it is empty, and at the shortest interval again once it has events.
+func TestPollerAdaptsItsIntervalToTheOutbox(t *testing.T) {
+	const ms = time.Millisecond
+
+	tests := []struct {
+		name    string
+		options []poller.Option[ids.AggID]
+		// idle are the waits between the polls of an empty outbox
+		idle []time.Duration
+		// active is the wait after events are found, and next the one after the outbox is found empty again
+		active, next time.Duration
+	}{
+		{
+			name:   "default",
+			idle:   []time.Duration{400 * ms, 800 * ms, 1600 * ms, 2000 * ms, 2000 * ms},
+			active: 200 * ms,
+			next:   400 * ms,
+		},
+		{
+			name: "custom",
+			options: []poller.Option[ids.AggID]{
+				poller.WithPollInterval[ids.AggID](100 * ms),
+				poller.WithMaxPollInterval[ids.AggID](300 * ms),
+			},
+			idle:   []time.Duration{200 * ms, 300 * ms, 300 * ms},
+			active: 100 * ms,
+			next:   200 * ms,
+		},
+		{
+			name: "fixed when the maximum is not greater than the interval",
+			options: []poller.Option[ids.AggID]{
+				poller.WithPollInterval[ids.AggID](5 * time.Second),
+			},
+			idle:   []time.Duration{5 * time.Second, 5 * time.Second},
+			active: 5 * time.Second,
+			next:   5 * time.Second,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				box := &outbox{}
+				sinker := &recorder{}
+				p := poller.New(quiet, box, tt.options...)
+
+				ctx, cancel := context.WithCancel(t.Context())
+				done := make(chan error, 1)
+				go func() { done <- p.Feed(ctx, sinker) }()
+
+				synctest.Wait()
+				require.Equal(t, 1, box.callCount(), "the first poll does not wait")
+				for k, wait := range tt.idle {
+					time.Sleep(wait)
+					synctest.Wait()
+					require.Equal(t, k+2, box.callCount())
+				}
+
+				events := newEvents(1)
+				box.mu.Lock()
+				box.pending = append(box.pending, events...)
+				box.callTimes = nil
+				box.mu.Unlock()
+
+				time.Sleep(tt.idle[len(tt.idle)-1] + tt.active + tt.next)
+				synctest.Wait()
+				require.Equal(t, eventIDs(events), sinker.received())
+
+				// the first two are the poll that finds the event and the one that finds the outbox drained
+				box.mu.Lock()
+				times := box.callTimes
+				box.mu.Unlock()
+				require.Len(t, times, 4)
+				require.Equal(t, tt.active, times[2].Sub(times[1]))
+				require.Equal(t, tt.next, times[3].Sub(times[2]))
+
+				cancel()
+				require.NoError(t, <-done)
+			})
+		})
+	}
 }

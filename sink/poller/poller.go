@@ -16,6 +16,9 @@ import (
 const (
 	maxWait    = time.Minute
 	minBackoff = 100 * time.Millisecond
+
+	defaultPollInterval    = 200 * time.Millisecond
+	defaultMaxPollInterval = 2 * time.Second
 )
 
 type Repository[K eventsourcing.ID] interface {
@@ -25,21 +28,35 @@ type Repository[K eventsourcing.ID] interface {
 }
 
 type Poller[K eventsourcing.ID] struct {
-	logger         *slog.Logger
-	store          Repository[K]
-	pullInterval   time.Duration
-	limit          int
-	aggregateKinds []eventsourcing.Kind
-	discriminator  store.DiscriminatorFilter
-	splits         uint32
-	splitIDs       []uint32
+	logger *slog.Logger
+	store  Repository[K]
+	// pullInterval is the interval while there are events. It doubles with every empty pull, up to maxPullInterval.
+	pullInterval    time.Duration
+	maxPullInterval time.Duration
+	limit           int
+	aggregateKinds  []eventsourcing.Kind
+	discriminator   store.DiscriminatorFilter
+	splits          uint32
+	splitIDs        []uint32
 }
 
 type Option[K eventsourcing.ID] func(*Poller[K])
 
+// WithPollInterval sets the shortest interval between polls, used while there are events to forward.
+// The interval doubles every time the outbox is found empty, up to the one set by WithMaxPollInterval.
+// The default is 200ms.
 func WithPollInterval[K eventsourcing.ID](pollInterval time.Duration) Option[K] {
 	return func(p *Poller[K]) {
 		p.pullInterval = pollInterval
+	}
+}
+
+// WithMaxPollInterval sets the longest interval between polls, reached when the outbox stays empty.
+// It is the longest that an event can wait to be noticed after a quiet period. The default is 2s.
+// If it is not greater than the poll interval, the outbox is always polled at the poll interval.
+func WithMaxPollInterval[K eventsourcing.ID](maxPollInterval time.Duration) Option[K] {
+	return func(p *Poller[K]) {
+		p.maxPullInterval = maxPollInterval
 	}
 }
 
@@ -82,15 +99,17 @@ func WithDiscriminator[K eventsourcing.ID](filter store.DiscriminatorFilter) Opt
 
 func New[K eventsourcing.ID](logger *slog.Logger, repository Repository[K], options ...Option[K]) Poller[K] {
 	p := Poller[K]{
-		logger:       logger,
-		pullInterval: 200 * time.Millisecond,
-		limit:        20,
-		store:        repository,
+		logger:          logger,
+		pullInterval:    defaultPollInterval,
+		maxPullInterval: defaultMaxPollInterval,
+		limit:           20,
+		store:           repository,
 	}
 
 	for _, o := range options {
 		o(&p)
 	}
+	p.maxPullInterval = max(p.maxPullInterval, p.pullInterval)
 
 	return p
 }
@@ -107,24 +126,32 @@ func (p *Poller[K]) Feed(ctx context.Context, sinker sink.Sinker[K]) error {
 func (p *Poller[K]) pull(ctx context.Context, sinker sink.Sinker[K]) {
 	// backoff is kept apart from the wait, which can be zero after a slow but successful pull
 	backoff := p.pullInterval
+	interval := p.pullInterval
 
 	for {
 		var wait time.Duration
 		now := time.Now()
-		err := p.catchUp(ctx, sinker)
+		found, err := p.catchUp(ctx, sinker)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
 			backoff = min(max(backoff, minBackoff)*3, maxWait)
 			wait = backoff
+			// events may have piled up during the failure
+			interval = p.pullInterval
 			p.logger.Error("Failure retrieving events. Backing off.",
 				"backoff", wait,
 				log.Err(err),
 			)
 		} else {
 			backoff = p.pullInterval
-			wait = max(p.pullInterval-time.Since(now), 0)
+			if found {
+				interval = p.pullInterval
+			} else {
+				interval = min(max(interval, time.Millisecond)*2, p.maxPullInterval)
+			}
+			wait = max(interval-time.Since(now), 0)
 		}
 
 		t := time.NewTimer(wait)
@@ -137,7 +164,8 @@ func (p *Poller[K]) pull(ctx context.Context, sinker sink.Sinker[K]) {
 	}
 }
 
-func (p *Poller[K]) catchUp(ctx context.Context, sinker sink.Sinker[K]) error {
+// catchUp forwards the events until the outbox is empty. It returns false if there was nothing to forward.
+func (p *Poller[K]) catchUp(ctx context.Context, sinker sink.Sinker[K]) (bool, error) {
 	// a poller only handles the events for its filter, leaving the others in the outbox for the poller they belong to
 	filter := store.Filter{
 		AggregateKinds: p.aggregateKinds,
@@ -146,21 +174,23 @@ func (p *Poller[K]) catchUp(ctx context.Context, sinker sink.Sinker[K]) error {
 		SplitIDs:       p.splitIDs,
 	}
 
-	loop := true
-	for loop {
+	found := false
+	for {
 		events, err := p.store.PendingEvents(ctx, p.limit, filter)
 		if err != nil {
-			return faults.Wrap(err)
+			return found, faults.Wrap(err)
 		}
+		if len(events) == 0 {
+			return found, nil
+		}
+		found = true
 		for _, evt := range events {
 			err = p.handle(ctx, evt, sinker)
 			if err != nil {
-				return faults.Wrap(err)
+				return found, faults.Wrap(err)
 			}
 		}
-		loop = len(events) != 0
 	}
-	return nil
 }
 
 func (p *Poller[K]) handle(ctx context.Context, e *eventsourcing.Event[K], sinker sink.Sinker[K]) error {
